@@ -1,0 +1,25 @@
+[Unit]
+Description=DSH remote MCP gateway
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=true
+LoadCredential=settings.json:/etc/dsh-mcp-bridge/settings.json
+StateDirectory=dsh-mcp-bridge
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/dsh-mcp-bridge/current/server.py --settings ${CREDENTIALS_DIRECTORY}/settings.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

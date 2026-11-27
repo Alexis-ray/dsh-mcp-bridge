@@ -1,0 +1,10 @@
+{
+  "mcpToken": "REPLACE_WITH_A_RANDOM_MCP_TOKEN",
+  "bridgeToken": "REPLACE_WITH_A_DIFFERENT_RANDOM_WORKER_TOKEN",
+  "allowedOrigins": [],
+  "oauth": {
+    "issuer": "https://mcp.example.com",
+    "ownerCodeSha256": "REPLACE_WITH_THE_SHA256_OF_YOUR_OWNER_CODE",
+    "dbPath": "/var/lib/dsh-mcp-bridge/oauth.sqlite3"
+  }
+}

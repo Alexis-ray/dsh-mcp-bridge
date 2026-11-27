@@ -1,0 +1,16 @@
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+settings.json
+settings.*.json
+*.settings.json
+*.log
+*.db
+*.sqlite
+*.sqlite3*
+/tmp/
+*.pem
+*.key

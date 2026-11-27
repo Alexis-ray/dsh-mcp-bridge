@@ -1,0 +1,75 @@
+limit_req_zone $binary_remote_addr zone=dsh_mcp_oauth:1m rate=8r/s;
+map $http_user_agent $dsh_mcp_source {
+    "~*^Google(?:/|$)" google;
+    default other;
+}
+log_format dsh_mcp_status '$time_iso8601 $dsh_mcp_source $request_method $status $upstream_status $request_time';
+
+server {
+    listen 80;
+    server_name mcp.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 308 https://$server_name$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name mcp.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/mcp.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/mcp.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    access_log off;
+    client_max_body_size 2m;
+    client_body_timeout 15s;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_read_timeout 55s;
+    proxy_buffering off;
+
+    location = /mcp {
+        access_log /var/log/nginx/dsh-mcp-status.log dsh_mcp_status;
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location ^~ /image-preview/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location ^~ /.well-known/ {
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location ^~ /oauth/ {
+        client_max_body_size 16k;
+        limit_req zone=dsh_mcp_oauth burst=32 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location = /bridge/v1/poll {
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location = /bridge/v1/complete {
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location = /healthz {
+        proxy_pass http://127.0.0.1:18746;
+    }
+
+    location / {
+        return 404;
+    }
+}

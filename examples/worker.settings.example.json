@@ -1,0 +1,8 @@
+{
+  "baseUrl": "https://mcp.example.com",
+  "bridgeToken": "REPLACE_WITH_A_DIFFERENT_RANDOM_WORKER_TOKEN",
+  "workspaceRoot": "C:/path/to/workspace",
+  "instructionsPath": "C:/path/to/workspace/AGENTS.md",
+  "dshExe": "C:/path/to/DeepSeek Harness.exe",
+  "dshAppAsar": "C:/path/to/resources/app.asar"
+}

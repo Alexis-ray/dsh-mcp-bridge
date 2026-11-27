@@ -1,0 +1,711 @@
+"""Stateless MCP Streamable HTTP gateway for one Windows DSH executor."""
+
+import argparse
+import base64
+import hmac
+import json
+import logging
+import re
+import secrets
+import socket
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from oauth import OAuthService
+
+
+LOG = logging.getLogger("dsh-gateway")
+SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]{32,256}={0,2}")
+JOB_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
+MCP_TIMEOUT_SECONDS = 45
+POLL_TIMEOUT_SECONDS = 20
+MAX_PENDING = 16
+MAX_HTTP_REQUESTS = 40
+MAX_MCP_BYTES = 131_072
+MAX_COMPLETE_BYTES = 2_097_152
+MCP_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call"}
+IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
+PREVIEW_PATH = re.compile(r"/image-preview/([A-Za-z0-9_-]{32})")
+PREVIEW_TTL_SECONDS = 600
+MAX_IMAGE_PREVIEWS = 24
+
+START_INSTRUCTIONS = (
+    "At the start of each workspace task, call get_prompt with empty arguments. "
+    "It retrieves the current workspace instructions directly from Windows. "
+    "Use workspace-relative paths for file tools. Use dsh_write to create or replace a file. "
+    "For targeted edits, first call dsh_read and supply its sha256 as expected_sha256 to dsh_edit. "
+    "Use dsh_read_image for local images. Mode metadata returns JPEG dimensions and checksum. "
+    "Mode base64_chunks returns JSON text with jpeg_base64_parts to join and decode. "
+    "Use dsh_pwsh to run PowerShell on Windows and the dsh_job tools for long-running commands."
+)
+
+
+def string(description, maximum=1024, minimum=1):
+    return {
+        "type": "string",
+        "description": description,
+        "minLength": minimum,
+        "maxLength": maximum,
+    }
+
+
+def tool(name, description, properties, required=(), read_only=True):
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(required),
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": not read_only,
+            "openWorldHint": False,
+        },
+    }
+
+
+SEARCH_PATH = string("Workspace-relative search path. Defaults to the workspace root.")
+FILE_PATH = string("Workspace-relative path to a UTF-8 text file.")
+JOB_ID = string("Job ID returned by dsh_pwsh.", 128)
+MUTATING_TOOLS = {"dsh_edit", "dsh_write", "dsh_pwsh", "dsh_job_kill"}
+TOOLS = {
+    item["name"]: item
+    for item in (
+        tool(
+            "get_prompt",
+            "Call at the start of a workspace task. Fetch current workspace rules and MCP usage directly from Windows.",
+            {},
+        ),
+        tool(
+            "dsh_glob",
+            "Find files under the configured Windows workspace using a glob.",
+            {"pattern": string("Glob pattern, for example **/*.md."), "path": SEARCH_PATH},
+            ("pattern",),
+        ),
+        tool(
+            "dsh_grep",
+            "Find lines that match a ripgrep regular expression in the Windows workspace.",
+            {
+                "pattern": string("Ripgrep regular expression."),
+                "path": SEARCH_PATH,
+                "include": string("Optional file glob filter."),
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1_048_576,
+                           "description": "Number of matches to skip. Defaults to 0."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000,
+                          "description": "Matches to return in this call. Defaults to 100."},
+            },
+            ("pattern",),
+        ),
+        tool(
+            "dsh_read",
+            "Read lines from a UTF-8 text file and return its SHA-256 version for guarded edits.",
+            {
+                "file_path": FILE_PATH,
+                "offset": {"type": "integer", "minimum": 1, "maximum": 1_048_576},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+            },
+            ("file_path",),
+        ),
+        tool(
+            "dsh_read_image",
+            "Read a local PNG, JPEG, WebP, or GIF. For code execution in text-only hosts, use mode=base64_chunks and join jpeg_base64_parts before decoding. "
+            "Mode metadata returns JPEG dimensions and checksum without image data.",
+            {
+                "file_path": string("Workspace-relative path to the image."),
+                "mode": {**string("auto returns the usual image result. base64 returns the JPEG Base64 string. "
+                                  "base64_json returns JSON text with jpeg_base64. base64_chunks returns JSON text with jpeg_base64_parts. "
+                                  "metadata returns only JPEG dimensions, encoded length, and SHA-256.", 13),
+                         "enum": ["auto", "base64", "base64_json", "base64_chunks", "metadata"]},
+                "max_edge": {"type": "integer", "minimum": 1, "maximum": 4096,
+                             "description": "Maximum width or height in pixels. Defaults to 1800 in auto mode and 768 for JPEG text modes."},
+                "max_chars": {"type": "integer", "minimum": 512, "maximum": 2_000_000,
+                              "description": "Base64 data budget for JPEG text modes. Defaults to 24000 characters."},
+            },
+            ("file_path",),
+        ),
+        tool(
+            "dsh_edit",
+            "Replace exactly one occurrence in an existing UTF-8 text file after checking its SHA-256 version.",
+            {
+                "file_path": FILE_PATH,
+                "old_string": string("Exact text to replace. It must be unique in the file.", 32_768),
+                "new_string": string("Replacement text. An empty string removes the matched text.", 32_768, 0),
+                "expected_sha256": {
+                    **string("SHA-256 version returned by dsh_read.", 64, 64),
+                    "pattern": "^[A-Fa-f0-9]{64}$",
+                },
+            },
+            ("file_path", "old_string", "new_string", "expected_sha256"),
+            read_only=False,
+        ),
+        tool(
+            "dsh_write",
+            "Create a UTF-8 text file or replace its entire contents. Creates missing parent directories.",
+            {"file_path": FILE_PATH, "content": string("Complete text to write, including any final newline.", MAX_MCP_BYTES, 0)},
+            ("file_path", "content"),
+            read_only=False,
+        ),
+        tool(
+            "dsh_pwsh",
+            "Run a PowerShell command on the local Windows computer. Use workdir to choose the command's directory. "
+            "For long commands, set run_in_background and use the returned job ID.",
+            {
+                "description": string("Short description of what the command does."),
+                "command": string("PowerShell command or script to execute.", MAX_MCP_BYTES),
+                "workdir": string("Windows directory or path relative to the workspace. Defaults to the workspace root."),
+                "timeoutMs": {"type": "integer", "minimum": 1, "maximum": 600_000,
+                              "description": "Foreground wait in milliseconds. Longer execution continues as a background job."},
+                "run_in_background": {"type": "boolean", "description": "Start a background job and return its ID."},
+            },
+            ("command",),
+            read_only=False,
+        ),
+        tool("dsh_job_list", "List running and finished DSH background jobs with their IDs and states.", {}),
+        tool(
+            "dsh_job_output",
+            "Read new output and the current state of a DSH background job.",
+            {
+                "job_id": JOB_ID,
+                "wait": {"type": "boolean", "description": "Wait for completion or the requested timeout."},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600_000,
+                               "description": "Maximum wait in milliseconds when wait is true."},
+            },
+            ("job_id",),
+        ),
+        tool(
+            "dsh_job_kill",
+            "Stop a DSH background job by its ID.",
+            {"job_id": JOB_ID, "reason": string("Optional reason for stopping the job.")},
+            ("job_id",),
+            read_only=False,
+        ),
+    )
+}
+
+
+def valid_arguments(name, arguments):
+    schema = TOOLS[name]["inputSchema"]
+    properties = schema["properties"]
+    if not isinstance(arguments, dict) or not set(schema["required"]) <= arguments.keys():
+        return False
+    if not arguments.keys() <= properties.keys():
+        return False
+    for key, value in arguments.items():
+        field = properties[key]
+        if field["type"] == "integer":
+            if type(value) is not int or not field["minimum"] <= value <= field["maximum"]:
+                return False
+        elif field["type"] == "boolean":
+            if type(value) is not bool:
+                return False
+        elif not isinstance(value, str) or not field["minLength"] <= len(value) <= field["maxLength"]:
+            return False
+        elif "pattern" in field and re.fullmatch(field["pattern"], value) is None:
+            return False
+        elif "enum" in field and value not in field["enum"]:
+            return False
+    return True
+
+
+def tool_error(message):
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+@dataclass
+class Job:
+    id: str
+    name: str
+    arguments: dict
+    deadline: float
+    leased: bool = False
+    result: dict | None = None
+
+
+class JobQueue:
+    def __init__(self, call_timeout=MCP_TIMEOUT_SECONDS, poll_timeout=POLL_TIMEOUT_SECONDS):
+        self.call_timeout = call_timeout
+        self.poll_timeout = poll_timeout
+        self.condition = threading.Condition()
+        self.pending = {}
+        self.last_poll = None
+
+    def execute(self, name, arguments):
+        started = time.monotonic()
+        with self.condition:
+            active_job = any(job.leased and job.deadline > started for job in self.pending.values())
+            executor_fresh = self.last_poll is not None and started - self.last_poll <= self.poll_timeout + 5
+            if not executor_fresh and not active_job:
+                return tool_error("Windows executor is offline. Try again once it has reconnected.")
+            if len(self.pending) >= MAX_PENDING:
+                return tool_error("Windows executor queue is full. Try again later.")
+
+            job = Job(uuid.uuid4().hex, name, arguments, started + self.call_timeout)
+            self.pending[job.id] = job
+            self.condition.notify_all()
+            try:
+                while job.result is None:
+                    remaining = job.deadline - time.monotonic()
+                    if remaining <= 0:
+                        LOG.info("%s %s timeout", job.id, job.name)
+                        if job.leased and name in MUTATING_TOOLS:
+                            return tool_error("The Windows operation timed out after delivery. Check its result before retrying.")
+                        return tool_error("Windows executor call timed out.")
+                    self.condition.wait(remaining)
+                LOG.info("%s %s %s", job.id, job.name, "error" if job.result.get("isError") else "ok")
+                return job.result
+            finally:
+                self.pending.pop(job.id, None)
+
+    def poll(self):
+        deadline = time.monotonic() + self.poll_timeout
+        with self.condition:
+            self.last_poll = time.monotonic()
+            while True:
+                now = time.monotonic()
+                for job in self.pending.values():
+                    if not job.leased and job.deadline > now:
+                        job.leased = True
+                        # The executor uses the gateway's remaining budget for this lease.
+                        return {
+                            "id": job.id,
+                            "name": job.name,
+                            "arguments": job.arguments,
+                            "remaining_ms": max(1, int((job.deadline - now) * 1000)),
+                        }
+                if now >= deadline:
+                    return None
+                self.condition.wait(deadline - now)
+
+    def complete(self, job_id, result):
+        with self.condition:
+            job = self.pending.get(job_id)
+            if job is not None and job.leased and job.result is None and job.deadline > time.monotonic():
+                job.result = result
+                self.condition.notify_all()
+
+
+def validate_result(result):
+    if not isinstance(result, dict):
+        return False
+    if not {"content", "structuredContent", "isError", "_meta"} >= result.keys():
+        return False
+    content = result.get("content")
+    if not isinstance(content, list) or not 1 <= len(content) <= 64:
+        return False
+    if "isError" in result and type(result["isError"]) is not bool:
+        return False
+    if "structuredContent" in result and not isinstance(result["structuredContent"], dict):
+        return False
+    if "_meta" in result and not isinstance(result["_meta"], dict):
+        return False
+    for item in content:
+        if not isinstance(item, dict):
+            return False
+        if item.get("type") == "text" and isinstance(item.get("text"), str):
+            continue
+        mime_type = item.get("mimeType")
+        if (item.get("type") != "image" or not isinstance(mime_type, str)
+                or mime_type not in IMAGE_MIME_TYPES or not isinstance(item.get("data"), str)):
+            return False
+        try:
+            if not base64.b64decode(item["data"], validate=True):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class ImagePreview:
+    data: bytes
+    mime_type: str
+    expires: float
+
+
+class ImagePreviews:
+    def __init__(self):
+        self.items = {}
+        self.lock = threading.Lock()
+
+    def add(self, data, mime_type):
+        now = time.monotonic()
+        token = secrets.token_urlsafe(24)
+        with self.lock:
+            while self.items:
+                oldest = next(iter(self.items))
+                if self.items[oldest].expires > now and len(self.items) < MAX_IMAGE_PREVIEWS:
+                    break
+                del self.items[oldest]
+            self.items[token] = ImagePreview(data, mime_type, now + PREVIEW_TTL_SECONDS)
+        return token
+
+    def get(self, token):
+        with self.lock:
+            image = self.items.get(token)
+            if image is not None and image.expires <= time.monotonic():
+                del self.items[token]
+                return None
+            return image
+
+
+class Gateway(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, address, settings):
+        self.settings = settings
+        self.oauth = OAuthService(settings["oauth"]) if "oauth" in settings else None
+        self.image_previews = ImagePreviews()
+        self.jobs = JobQueue(
+            settings.get("callTimeoutSeconds", MCP_TIMEOUT_SECONDS),
+            settings.get("pollTimeoutSeconds", POLL_TIMEOUT_SECONDS),
+        )
+        self.request_slots = threading.BoundedSemaphore(MAX_HTTP_REQUESTS)
+        super().__init__(address, Handler)
+
+    def process_request(self, request, address):
+        if not self.request_slots.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.request_slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.request_slots.release()
+
+    def handle_error(self, request, address):
+        LOG.warning("HTTP request handler failed")
+
+
+def reject_constant(_):
+    raise ValueError("non-JSON numeric constant")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "DSHMCP/1"
+    sys_version = ""
+    mcp_auth = "unchecked"
+    mcp_method = "unparsed"
+    mcp_error = "-"
+
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
+    def log_message(self, *_):
+        pass
+
+    def is_google_request(self):
+        return self.headers.get("User-Agent", "").lower().partition("/")[0] == "google"
+
+    def respond(self, status, value=None, headers=None):
+        data = b"" if value is None else json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        if self.path == "/mcp":
+            google = self.is_google_request()
+            if google or self.mcp_auth == "oauth":
+                LOG.info("MCP %s %s %s %s %d %s", "google" if google else "other", self.command,
+                         self.mcp_method, self.mcp_auth, status, self.mcp_error)
+        self.respond_bytes(status, data, "application/json" if data else None, headers)
+
+    def respond_bytes(self, status, data, content_type, headers=None):
+        self.close_connection = True
+        try:
+            self.send_response(status)
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if content_type is not None:
+                self.send_header("Content-Type", content_type)
+            for key, val in (headers or {}).items():
+                self.send_header(key, val)
+            self.end_headers()
+            if data and self.command != "HEAD":
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
+
+    def authorize(self, token_key):
+        oauth = self.server.oauth if token_key == "mcpToken" else None
+        headers = self.headers.get_all("Authorization", [])
+        if len(headers) == 1:
+            scheme, _, value = headers[0].partition(" ")
+            if scheme.lower() == "bearer" and TOKEN_PATTERN.fullmatch(value):
+                if hmac.compare_digest(value, self.server.settings[token_key]):
+                    self.mcp_auth = "fixed"
+                    return True
+                if oauth is not None and oauth.accepts(value):
+                    self.mcp_auth = "oauth"
+                    return True
+        self.mcp_auth = "rejected"
+        challenge = oauth.challenge if oauth is not None else 'Bearer realm="dsh-mcp"'
+        self.respond(401, {"error": "Unauthorized"}, {"WWW-Authenticate": challenge})
+        return False
+
+    def handle_oauth(self):
+        oauth = self.server.oauth
+        if oauth is None or not self.path.startswith(("/.well-known/", "/oauth/")):
+            return False
+        try:
+            target = urlsplit(self.path)
+        except ValueError:
+            self.respond(400, {"error": "Invalid request target"})
+            return True
+        return oauth.handle(self, self.command, target)
+
+    def allow_origin(self):
+        origins = self.headers.get_all("Origin", [])
+        if not origins or (
+            len(origins) == 1 and origins[0] in self.server.settings.get("allowedOrigins", [])
+        ):
+            return True
+        self.respond(403, {"error": "Origin not allowed"})
+        return False
+
+    def body(self, maximum):
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
+            self.respond(400, {"error": "Content-Length is required"})
+            return None
+        length = int(lengths[0])
+        if length > maximum:
+            self.respond(413, {"error": "Request body too large"})
+            return None
+        if self.headers.get_content_type() != "application/json":
+            self.respond(415, {"error": "Expected application/json"})
+            return None
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("incomplete body")
+            return (json.loads(raw.decode("utf-8"), parse_constant=reject_constant),)
+        except (ValueError, RecursionError, OSError):
+            self.respond(400, {"error": "Invalid JSON body"})
+            return None
+
+    def do_GET(self):
+        if self.serve_image_preview():
+            return
+        if self.handle_oauth():
+            return
+        if self.path == "/healthz":
+            self.respond(200, {"status": "ok"})
+        elif self.path == "/mcp":
+            if self.allow_origin() and self.authorize("mcpToken"):
+                self.respond(405, headers={"Allow": "POST"})
+        else:
+            self.respond(404, {"error": "Not found"})
+
+    def do_HEAD(self):
+        if not self.serve_image_preview():
+            self.respond(404, {"error": "Not found"})
+
+    def serve_image_preview(self):
+        match = PREVIEW_PATH.fullmatch(self.path)
+        if match is None:
+            return False
+        preview = self.server.image_previews.get(match.group(1))
+        if preview is None:
+            self.respond(404, {"error": "Image preview missing or expired"})
+        else:
+            self.respond_bytes(200, preview.data, preview.mime_type, {
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "X-Robots-Tag": "noindex, nofollow, noarchive",
+            })
+        return True
+
+    def do_DELETE(self):
+        if self.path == "/mcp" and self.allow_origin() and self.authorize("mcpToken"):
+            self.respond(405, headers={"Allow": "POST"})
+        elif self.path != "/mcp":
+            self.respond(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if self.handle_oauth():
+            return
+        if self.path == "/mcp":
+            if self.allow_origin() and self.authorize("mcpToken"):
+                self.handle_mcp()
+        elif self.path in {"/bridge/v1/poll", "/bridge/v1/complete"}:
+            if self.authorize("bridgeToken"):
+                self.handle_bridge()
+        else:
+            self.respond(404, {"error": "Not found"})
+
+    def rpc_result(self, request_id, result):
+        self.respond(200, {"jsonrpc": "2.0", "id": request_id, "result": result})
+
+    def rpc_error(self, request_id, code, message):
+        self.mcp_error = code
+        self.respond(200, {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+    def google_image_result(self, result):
+        if result.get("isError"):
+            return result
+        image = next((item for item in result["content"] if item.get("type") == "image"), None)
+        if image is None:
+            return result
+        metadata = result.get("structuredContent", {})
+        lines = [f"Image: {metadata.get('path', 'workspace image')}"]
+        if isinstance(metadata.get("width"), int) and isinstance(metadata.get("height"), int):
+            lines.append(f"Size: {metadata['width']} × {metadata['height']} pixels ({image['mimeType']})")
+        if self.server.oauth is not None:
+            token = self.server.image_previews.add(base64.b64decode(image["data"]), image["mimeType"])
+            url = f"{self.server.oauth.issuer}/image-preview/{token}"
+            lines.append(f"Image preview URL (available for up to 10 minutes): {url}")
+        if isinstance(metadata.get("pixelPreview"), str):
+            lines.extend(["", metadata["pixelPreview"]])
+        return {"content": [{"type": "text", "text": "\n".join(lines)}], "isError": False}
+
+    def trace_google_image(self, arguments, result):
+        blocks = result["content"]
+        first = blocks[0]
+        output = first.get("text", first.get("data", ""))
+        LOG.info("MCP image google auth=%s mode=%s max_edge=%s max_chars=%s blocks=%d first=%s chars=%d error=%s",
+                 self.mcp_auth, arguments.get("mode", "auto"), arguments.get("max_edge", "default"),
+                 arguments.get("max_chars", "default"), len(blocks), first["type"], len(output), result.get("isError", False))
+
+    def handle_mcp(self):
+        version = self.headers.get("MCP-Protocol-Version")
+        if version is not None and version not in SUPPORTED_VERSIONS:
+            self.mcp_error = "protocol_version"
+            self.respond(400, {"error": "Unsupported MCP protocol version"})
+            return
+        body = self.body(MAX_MCP_BYTES)
+        if body is None:
+            return
+        (message,) = body
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+            self.rpc_error(None, -32600, "Invalid Request")
+            return
+        method = message["method"]
+        self.mcp_method = method if method in MCP_METHODS else "other"
+        if "id" not in message:
+            self.respond(202)
+            return
+        request_id = message["id"]
+        params = message.get("params", {})
+        if type(request_id) not in {int, str}:
+            self.rpc_error(None, -32600, "Invalid request ID")
+        elif not isinstance(params, dict):
+            self.rpc_error(request_id, -32602, "Invalid params")
+        elif method == "initialize":
+            wanted = params.get("protocolVersion")
+            if not isinstance(wanted, str):
+                self.rpc_error(request_id, -32602, "protocolVersion must be a string")
+                return
+            self.rpc_result(request_id, {
+                "protocolVersion": wanted if wanted in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "dsh-mcp-bridge", "version": "1.5.0"},
+                "instructions": START_INSTRUCTIONS,
+            })
+        elif method == "ping":
+            self.rpc_result(request_id, {})
+        elif method == "tools/list":
+            self.rpc_result(request_id, {"tools": list(TOOLS.values())})
+        elif method == "tools/call":
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            if not isinstance(name, str) or name not in TOOLS:
+                self.rpc_error(request_id, -32602, "Unknown tool")
+            elif not valid_arguments(name, arguments):
+                self.rpc_error(request_id, -32602, "Arguments do not match the tool schema")
+            else:
+                result = self.server.jobs.execute(name, arguments)
+                if name == "dsh_read_image" and self.is_google_request():
+                    result = self.google_image_result(result)
+                    self.trace_google_image(arguments, result)
+                self.rpc_result(request_id, result)
+        else:
+            self.rpc_error(request_id, -32601, "Method not found")
+
+    def handle_bridge(self):
+        polling = self.path == "/bridge/v1/poll"
+        body = self.body(1024 if polling else MAX_COMPLETE_BYTES)
+        if body is None:
+            return
+        (data,) = body
+        if polling:
+            if data != {}:
+                self.respond(400, {"error": "Expected an empty object"})
+                return
+            job = self.server.jobs.poll()
+            self.respond(204 if job is None else 200, job)
+            return
+
+        if not isinstance(data, dict) or set(data) != {"id", "result"}:
+            self.respond(400, {"error": "Expected id and result"})
+            return
+        job_id, result = data["id"], data["result"]
+        if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id) or not validate_result(result):
+            self.respond(400, {"error": "Invalid completion"})
+            return
+        self.server.jobs.complete(job_id, result)
+        self.respond(204)
+
+
+def read_settings(path):
+    settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(settings, dict):
+        raise ValueError("Settings must be an object")
+    for key in ("mcpToken", "bridgeToken"):
+        token = settings.get(key)
+        if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token):
+            raise ValueError(f"{key} must be a random token with at least 32 URL-safe characters")
+    if hmac.compare_digest(settings["mcpToken"], settings["bridgeToken"]):
+        raise ValueError("MCP and executor tokens must differ")
+    if "oauth" in settings and not isinstance(settings["oauth"], dict):
+        raise ValueError("oauth must be a settings object")
+    origins = settings.get("allowedOrigins", [])
+    if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
+        raise ValueError("allowedOrigins must be a list of origin strings")
+    for key, maximum in (("callTimeoutSeconds", MCP_TIMEOUT_SECONDS), ("pollTimeoutSeconds", POLL_TIMEOUT_SECONDS)):
+        value = settings.get(key, maximum)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"{key} must be an integer between 1 and {maximum}")
+    return settings
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--settings", required=True, type=Path)
+    parser.add_argument("--port", type=int, default=18746)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        settings = read_settings(args.settings)
+        with Gateway(("127.0.0.1", args.port), settings) as gateway:
+            LOG.info("Listening on 127.0.0.1:%s", gateway.server_port)
+            gateway.serve_forever()
+    except (OSError, ValueError) as error:
+        LOG.error("Gateway startup failed: %s", error)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
