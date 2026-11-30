@@ -90,8 +90,15 @@ TOOLS = {
         ),
         tool(
             "dsh_glob",
-            "Find files under the configured Windows workspace using a glob.",
-            {"pattern": string("Glob pattern, for example **/*.md."), "path": SEARCH_PATH},
+            "Find files whose paths match a glob. Returns one page of paths; the footer reports the offset for the next page.",
+            {
+                "pattern": string("Glob pattern, for example **/*.md."),
+                "path": SEARCH_PATH,
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1_048_576,
+                           "description": "Number of paths to skip. Defaults to 0."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20000,
+                          "description": "Paths to return in this call. Defaults to 100."},
+            },
             ("pattern",),
         ),
         tool(
@@ -114,7 +121,8 @@ TOOLS = {
             {
                 "file_path": FILE_PATH,
                 "offset": {"type": "integer", "minimum": 1, "maximum": 1_048_576},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200000,
+                          "description": "Lines to return. Defaults to 2000; the result reports the offset for the next page."},
             },
             ("file_path",),
         ),

@@ -23,6 +23,11 @@ const DEFAULT_BASE64_EDGE = 768;
 const DEFAULT_BASE64_CHARS = 24_000;
 const MAX_BASE64_CHARS = 2_000_000;
 const GLOB_RESULT_LIMIT = 20_000;
+const GLOB_PAGE_DEFAULT = 100;
+const GREP_PAGE_DEFAULT = 100;
+const GREP_PAGE_MAX = 20_000;
+const GREP_LINE_PREVIEW = 1024;
+const READ_LINES_DEFAULT = 2_000;
 const GLOB_VCS_EXCLUDES = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'];
 // A day. The gateway's own call deadline is the tighter of the two when a caller
 // only waits for the foreground result; background jobs are never capped.
@@ -194,11 +199,18 @@ function executionResult(name, result) {
   const response = nativeResult(result);
   if (result.isError) return response;
   if (name === 'pwsh') {
-    const { kind, cwd, jobId, exitCode, timedOut } = result.value;
+    const { kind, cwd, jobId, exitCode, timedOut, stdout, stderr } = result.value;
     response.structuredContent = Object.fromEntries(Object.entries({ kind, cwd, jobId, exitCode, timedOut })
       .filter(([, value]) => value !== undefined));
     if (typeof exitCode === 'number') {
       appendText(response, `Exit code: ${exitCode}`);
+    }
+    const spilled = [stdout, stderr]
+      .filter((stream) => stream?.truncated)
+      .map((stream) => stream.spillPath)
+      .filter(Boolean);
+    if (spilled.length) {
+      appendText(response, `Output was truncated. Full text: ${spilled.join(', ')} (read it with dsh_read or Select-String instead of re-running the command).`);
     }
   } else if (name === 'job_list') {
     response.structuredContent = { jobs: result.value };
@@ -363,13 +375,13 @@ async function readImage(requireDsh, target, { mode, maxEdge, maxChars }, signal
   throw new RequestError('The resized image still exceeds the MCP response size. Try a smaller max_edge.');
 }
 
-async function globWorkspace(requireDsh, root, pattern, signal) {
+async function globWorkspace(requireDsh, directory, pattern, { offset, limit }, signal) {
   signal.throwIfAborted();
   const { rgPath } = requireDsh('@vscode/ripgrep');
   const executable = rgPath.replace(/\.asar(?=[\\/])/u, '.asar.unpacked');
   const exclusions = GLOB_VCS_EXCLUDES.flatMap((name) => [`--glob=!**/${name}`, `--glob=!**/${name}/**`]);
   const child = spawn(executable, ['--no-config', '--files', `--glob=${pattern}`, '--no-ignore', '--hidden', ...exclusions, '--', '.'], {
-    cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    cwd: directory, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
   });
   const done = new Promise((resolve) => {
     child.once('error', () => resolve(null));
@@ -377,24 +389,38 @@ async function globWorkspace(requireDsh, root, pattern, signal) {
   });
   const stop = () => child.kill();
   signal.addEventListener('abort', stop, { once: true });
+  const stopAt = offset + limit;
   try {
     const paths = [];
-    let partial = false;
+    let seen = 0;
+    let more = false;
     for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
       if (!line) continue;
-      if (paths.length === GLOB_RESULT_LIMIT) {
-        partial = true;
+      if (seen >= stopAt) {
+        more = true;
         stop();
         break;
       }
-      paths.push(line.replace(/^\.[\\/]/, '').replaceAll('\\', '/'));
+      seen += 1;
+      if (seen > offset) paths.push(line.replace(/^\.[\\/]/, '').replaceAll('\\', '/'));
     }
     const exitCode = await done;
     signal.throwIfAborted();
-    if (!partial && exitCode !== 0 && exitCode !== 1) throw new RequestError('File search failed. Check the glob pattern.');
-    if (paths.length === 0) return textResult('No files matched.');
-    return textResult(partial ? `Showing the first ${paths.length} matches. Narrow pattern or path for more specific results.\n\n${paths.join('\n')}`
-      : paths.join('\n'));
+    if (!more && exitCode !== 0 && exitCode !== 1) throw new RequestError('File search failed. Check the glob pattern.');
+    if (seen === 0) return textResult('No files matched.');
+    if (paths.length === 0) {
+      return textResult(`No files at offset ${offset}. ${seen === stopAt ? `At least ${seen} matched.` : `${seen} matched in total.`}`);
+    }
+    const end = offset + paths.length;
+    const noun = seen === 1 && !more ? 'file' : 'files';
+    const header = more
+      ? `Showing ${offset + 1}-${end} of at least ${stopAt} ${noun}. Pass offset=${end} for the next page.`
+      : `${seen} ${noun} matched. Showing ${offset + 1}-${end}.`;
+    const footer = more ? '' : '';
+    return {
+      ...textResult(`${header}\n\n${paths.join('\n')}${footer}`),
+      structuredContent: { showing: paths.length, offset, next_offset: more ? end : null },
+    };
   } finally {
     signal.removeEventListener('abort', stop);
     if (child.exitCode === null && child.signalCode === null) stop();
@@ -402,12 +428,20 @@ async function globWorkspace(requireDsh, root, pattern, signal) {
   }
 }
 
+/** Bound one matched line for a paged grep row; the complete line stays in the file. */
+function previewLine(line) {
+  return line.length > GREP_LINE_PREVIEW
+    ? `${line.slice(0, GREP_LINE_PREVIEW)} … (+${line.length - GREP_LINE_PREVIEW} chars)`
+    : line;
+}
+
 function grepPage(matches, offset, limit) {
   const page = matches.slice(offset, offset + limit);
   const end = offset + page.length;
-  const title = page.length ? `Found ${matches.length} matches. Showing ${offset + 1}–${end}.`
-    : `Found ${matches.length} matches. No matches at offset ${offset}.`;
-  const lines = page.map(({ path: matchPath, lineNumber, line }) => `${matchPath}:${lineNumber}: ${line.replace(/\r?\n$/u, '')}`);
+  const title = matches.length
+    ? `Found ${matches.length} matches. Showing ${offset + 1}–${end}.`
+    : 'No matches found.';
+  const lines = page.map(({ path: matchPath, lineNumber, line }) => `${matchPath}:${lineNumber}: ${previewLine(line)}`);
   const nextOffset = end < matches.length ? end : null;
   if (nextOffset !== null) lines.push(`Next offset: ${nextOffset}`);
   return { ...textResult([title, ...lines].join('\n')), structuredContent: { total: matches.length, offset, next_offset: nextOffset } };
@@ -435,8 +469,8 @@ async function getPrompt(settings, args, signal) {
     '开始任务时调用 `get_prompt`。以下是 Windows 工作区的 Agent 守则。',
     `当前工作根目录是 \`${settings.workspaceRoot}\`。相对路径按该目录解析，\`.\` 表示根目录。`,
     '绝对路径（`C:\\...`、`D:\\...`、UNC）同样可用，整个本机都在可读写范围内，不受工作区限制。',
-    '使用 `dsh_glob` 查找文件，使用 `dsh_grep` 查找匹配的文本。',
-    '日志或搜索结果较多时，可在 `dsh_grep` 传 `limit` 和 `offset` 分页。',
+    '使用 `dsh_glob` 查找文件，使用 `dsh_grep` 查找匹配的文本。两者默认每页 100 条，需要更多用 `limit`（最多 20000）和 `offset`；结果末尾会给出下一页的 offset。',
+    '`dsh_read` 默认返回前 2000 行，超过时结果会写明总行数和下一页的 offset。',
     '使用 `dsh_write` 新建文件或整份重写文件，提供 `file_path` 与完整的 UTF-8 `content`。',
     '使用 `dsh_read_image` 查看本机截图和图片，传相对 `file_path`。大图会自动等比缩放。',
     'Gemini 中需要把图片交给代码时，用 `dsh_read_image` 的 `mode: "base64_chunks"`，解析单个 JSON 文本块，拼接 `jpeg_base64_parts` 后解码。只需要核对 JPEG 尺寸或哈希时，用 `mode: "metadata"`。两者使用相同的 `max_edge` 和 `max_chars` 设置。',
@@ -513,22 +547,30 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
 
     if (name === 'dsh_glob' || name === 'dsh_grep') {
       const glob = name === 'dsh_glob';
-      checkArguments(args, ['pattern'], glob ? ['path'] : ['path', 'include', 'limit', 'offset']);
+      checkArguments(args, ['pattern'], glob ? ['path', 'offset', 'limit'] : ['path', 'include', 'limit', 'offset']);
       checkString(args.pattern, 'search pattern', 4096);
       if (args.include !== undefined) checkString(args.include, 'grep filter', 1024);
+      if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 0)) {
+        throw new RequestError('Invalid offset.');
+      }
+      const requested = args.limit === undefined ? (glob ? GLOB_PAGE_DEFAULT : GREP_PAGE_DEFAULT) : args.limit;
+      const cap = glob ? GLOB_RESULT_LIMIT : GREP_PAGE_MAX;
+      if (!Number.isSafeInteger(requested) || requested < 1) throw new RequestError('Invalid limit.');
+      const limit = Math.min(requested, cap);
+      const offset = args.offset ?? 0;
       const target = await resolveWorkspacePath(root, args.path ?? '.');
       // Glob always runs through our own ripgrep so that a relative and an absolute
       // starting directory behave identically.
       if (glob) {
         if (!target.info.isDirectory()) throw new RequestError('Glob path must be a directory.');
-        return globWorkspace(requireDsh, target.candidate, args.pattern, signal);
+        return globWorkspace(requireDsh, target.candidate, args.pattern, { offset, limit }, signal);
       }
-      const { limit, offset, ...searchArgs } = args;
-      const result = await execute(id, name.slice(4), { ...searchArgs, path: target.relative }, signal);
-      if (!result.isError && (limit !== undefined || offset !== undefined)) {
-        return grepPage(result.value.matches, offset ?? 0, limit ?? 100);
-      }
-      return nativeResult(result, root);
+      const { limit: _limit, offset: _offset, ...searchArgs } = args;
+      const result = await execute(id, 'grep', { ...searchArgs, path: target.relative }, signal);
+      // Always page: the native render would otherwise return every retained match
+      // at once, which is the single largest token sink in this bridge.
+      if (result.isError) return nativeResult(result, root);
+      return grepPage(result.value.matches, offset, limit);
     }
 
     const read = name === 'dsh_read';
@@ -555,13 +597,17 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
     if (read) {
       if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 1)) throw new RequestError('Invalid read offset.');
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 200_000)) throw new RequestError('Invalid read limit.');
-      const response = nativeResult(await execute(id, 'read', { ...args, file_path: target.candidate }, signal), root);
+      const offset = args.offset ?? 1;
+      const limit = args.limit ?? READ_LINES_DEFAULT;
+      const response = nativeResult(await execute(id, 'read', { ...args, offset, limit, file_path: target.candidate }, signal), root);
       if (response.isError) return response;
       if (snapshot.version !== (await ctx.fs.stat(snapshot.native, signal))?.version) {
         throw new RequestError('File changed while it was being read. Try reading it again.');
       }
       response.structuredContent = { path: target.relative, sha256: snapshot.sha256 };
       appendText(response, `sha256: ${snapshot.sha256}`);
+      // The native read already ends with "(Showing lines X-Y of N. Use offset=...)"
+      // whenever it did not reach EOF, so no extra footer is added here.
       return response;
     }
 
@@ -713,7 +759,7 @@ async function boot(settings) {
   await ctx.plugin(pwshTool);
   await ctx.plugin(jobTools, { completionDelivery: 'quiet' });
   await ctx.plugin(fileTools, { readImage: false, readMaxBytes: 1024 * 1024, readLimit: 200_000 });
-  await ctx.plugin(searchTools, { sampleOverCapGlobResults: true, globMaxResults: GLOB_RESULT_LIMIT, grepMaxMatches: 20_000, grepMaxLineBytes: 4096, rawOutputMaxBytes: 64 * 1024 * 1024 });
+  await ctx.plugin(searchTools, { sampleOverCapGlobResults: true, globMaxResults: GLOB_RESULT_LIMIT, grepMaxMatches: GREP_PAGE_MAX, grepMaxLineBytes: GREP_LINE_PREVIEW, rawOutputMaxBytes: 64 * 1024 * 1024 });
   if (![...TOOL_NAMES].filter((name) => !['get_prompt', 'dsh_read_image'].includes(name)).every((name) => ctx.tools.get(name.slice(4)))) {
     throw new Error('Required DSH tools did not register.');
   }
