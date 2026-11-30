@@ -10,6 +10,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from html import escape
@@ -241,6 +242,9 @@ class OAuthService:
         if not isinstance(self.owner_code_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", self.owner_code_hash):
             raise ValueError("Invalid OAuth owner approval code hash")
         self.consent_key = secrets.token_bytes(32)
+        self.register_limit = max(1, int(config.get("registrationsPerHour", 30)))
+        self.register_log = {}
+        self.register_lock = threading.Lock()
         self.db_path = config.get("dbPath")
         if not isinstance(self.db_path, str) or not self.db_path or self.db_path == ":memory:":
             raise ValueError("OAuth requires a persistent database path")
@@ -341,8 +345,30 @@ class OAuthService:
             "scopes_supported": [SCOPE],
         })
 
+    def throttle_registration(self, handler):
+        """Bound how fast one address can mint clients.
+
+        Registration is unauthenticated by design, so without a cap a burst can
+        reach MAX_CLIENTS and evict a client that is already linked, breaking a
+        working caller.
+        """
+        address = handler.client_address[0]
+        now = int(time.time())
+        with self.register_lock:
+            recent = [stamp for stamp in self.register_log.get(address, []) if now - stamp < 3600]
+            if len(recent) >= self.register_limit:
+                raise OAuthError("temporarily_unavailable", 429)
+            recent.append(now)
+            self.register_log[address] = recent
+            if len(self.register_log) > 1024:
+                self.register_log = {
+                    key: stamps for key, stamps in self.register_log.items()
+                    if stamps and stamps[-1] > now - 3600
+                }
+
     def register(self, handler, _):
         data = read_json(handler)
+        self.throttle_registration(handler)
         redirects = data.get("redirect_uris")
         if (
             not isinstance(redirects, list) or not 1 <= len(redirects) <= 6

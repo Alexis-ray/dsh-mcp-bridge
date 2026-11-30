@@ -232,6 +232,94 @@ class Job:
     orphan: bool = False
 
 
+SECRET_ARG = re.compile(r"(secret|token|password|passwd|key|credential|authorization|code)", re.I)
+
+
+def summarize_arguments(arguments):
+    """Describe a tool call without copying file contents or credentials into the log."""
+    summary = {}
+    for key, value in arguments.items():
+        if SECRET_ARG.search(str(key)):
+            summary[key] = "<redacted>"
+        elif isinstance(value, str):
+            summary[key] = value if len(value) <= 160 else value[:160] + "...(%d chars)" % len(value)
+        elif isinstance(value, (int, float, bool)) or value is None:
+            summary[key] = value
+        elif isinstance(value, list):
+            summary[key] = "[%d items]" % len(value)
+        elif isinstance(value, dict):
+            summary[key] = "{%d keys}" % len(value)
+        else:
+            summary[key] = str(value)[:40]
+    return summary
+
+
+class AuditLog:
+    """Append-only record of every tool call, kept beside the gateway settings."""
+
+    def __init__(self, path, max_bytes=64 * 1024 * 1024):
+        self.path = Path(path) if path else None
+        self.max_bytes = max_bytes
+        self.lock = threading.Lock()
+
+    def write(self, record):
+        if self.path is None:
+            return
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self.lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+                    rotated = self.path.with_name(self.path.name + ".1")
+                    try:
+                        if rotated.exists():
+                            rotated.unlink()
+                        self.path.rename(rotated)
+                    except OSError:
+                        LOG.warning("Could not rotate the audit log", exc_info=True)
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                LOG.exception("Could not append an audit record")
+
+
+class FailureLimiter:
+    """Stop a burst of failed authentication from being retried without cost.
+
+    Every request arrives from 127.0.0.1 (Tailscale Funnel proxies to the local
+    port), so counting per address would let one attacker lock out every client.
+    The limit is therefore global, and set high enough that only a brute-force
+    attempt reaches it.
+    """
+
+    def __init__(self, limit=60, window=300.0, cooldown=60.0):
+        self.limit = max(1, int(limit))
+        self.window = float(window)
+        self.cooldown = float(cooldown)
+        self.lock = threading.Lock()
+        self.failures = {}
+
+    def blocked_for(self, key):
+        with self.lock:
+            _, until, _ = self.failures.get(key, (0, 0.0, 0.0))
+        remaining = until - time.monotonic()
+        return remaining if remaining > 0 else 0.0
+
+    def record_failure(self, key):
+        now = time.monotonic()
+        with self.lock:
+            hits, _, last = self.failures.get(key, (0, 0.0, 0.0))
+            if now - last > self.window:
+                hits = 0
+            hits += 1
+            until = now + self.cooldown if hits >= self.limit else 0.0
+            self.failures[key] = (hits, until, now)
+
+    def record_success(self, key):
+        with self.lock:
+            self.failures.pop(key, None)
+
+
 class JobStore:
     """Persists queued jobs so a gateway restart does not silently drop work."""
 
@@ -556,6 +644,12 @@ class Gateway(ThreadingHTTPServer):
         self.settings = settings
         self.oauth = OAuthService(settings["oauth"]) if "oauth" in settings else None
         self.image_previews = ImagePreviews()
+        self.audit = AuditLog(settings.get("auditPath"))
+        self.failures = FailureLimiter(
+            settings.get("authFailureLimit", 60),
+            settings.get("authFailureWindowSeconds", 300),
+            settings.get("authFailureCooldownSeconds", 60),
+        )
         self.jobs = JobQueue(
             settings.get("callTimeoutSeconds", MCP_TIMEOUT_SECONDS),
             settings.get("pollTimeoutSeconds", POLL_TIMEOUT_SECONDS),
@@ -640,17 +734,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorize(self, token_key):
         oauth = self.server.oauth if token_key == "mcpToken" else None
+        limiter = self.server.failures
+        remote = self.client_address[0]
+        throttled = limiter.blocked_for(remote)
+        if throttled:
+            self.mcp_auth = "throttled"
+            self.respond(429, {"error": "Too many failed attempts"},
+                         {"Retry-After": str(int(throttled) + 1)})
+            return False
         headers = self.headers.get_all("Authorization", [])
         if len(headers) == 1:
             scheme, _, value = headers[0].partition(" ")
             if scheme.lower() == "bearer" and TOKEN_PATTERN.fullmatch(value):
                 if hmac.compare_digest(value, self.server.settings[token_key]):
                     self.mcp_auth = "fixed"
+                    limiter.record_success(remote)
                     return True
                 if oauth is not None and oauth.accepts(value):
                     self.mcp_auth = "oauth"
+                    limiter.record_success(remote)
                     return True
         self.mcp_auth = "rejected"
+        limiter.record_failure(remote)
         challenge = oauth.challenge if oauth is not None else 'Bearer realm="dsh-mcp"'
         self.respond(401, {"error": "Unauthorized"}, {"WWW-Authenticate": challenge})
         return False
@@ -869,13 +974,33 @@ class Handler(BaseHTTPRequestHandler):
             elif not valid_arguments(name, arguments):
                 self.rpc_error(request_id, -32602, "Arguments do not match the tool schema")
             else:
+                started = time.monotonic()
                 result = self.server.jobs.execute(name, arguments)
                 if name == "dsh_read_image" and self.is_google_request():
                     result = self.google_image_result(result)
                     self.trace_google_image(arguments, result)
                 self.rpc_result(request_id, result)
+                self.record_audit(name, arguments, result, started)
         else:
             self.rpc_error(request_id, -32601, "Method not found")
+
+    def record_audit(self, name, arguments, result, started):
+        audit = getattr(self.server, "audit", None)
+        if audit is None:
+            return
+        try:
+            size = len(json.dumps(result, separators=(",", ":")))
+        except (TypeError, ValueError):
+            size = -1
+        audit.write({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "tool": name,
+            "ok": not (isinstance(result, dict) and bool(result.get("isError"))),
+            "ms": int((time.monotonic() - started) * 1000),
+            "bytes": size,
+            "auth": getattr(self, "mcp_auth", ""),
+            "args": summarize_arguments(arguments),
+        })
 
     def handle_bridge(self):
         polling = self.path == "/bridge/v1/poll"
@@ -933,6 +1058,7 @@ def main():
     try:
         settings = read_settings(args.settings)
         settings["jobsDbPath"] = str(args.settings.parent / "jobs.sqlite3")
+        settings.setdefault("auditPath", str(args.settings.parent / "audit.jsonl"))
         with Gateway(("127.0.0.1", args.port), settings) as gateway:
             LOG.info("Listening on 127.0.0.1:%s", gateway.server_port)
             gateway.serve_forever()
