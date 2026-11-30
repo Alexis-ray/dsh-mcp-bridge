@@ -1,29 +1,35 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+// Two hard-wired limits remain in this file on purpose, and neither is a capability
+// limit: the MCP wire budget for one image payload (Gemini cannot accept a larger
+// response) and the size of the instructions file. Everything else is a default that
+// worker.settings.json can raise.
+const MAX_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_PROMPT_BYTES = 64 * 1024;
-const MAX_JOB_BYTES = 4 * 1024 * 1024 + 1024;
-const MAX_RESULT_BYTES = 8 * 1024 * 1024;
-const MAX_IMAGE_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_JOB_BYTES = 64 * 1024 * 1024;
+const MAX_RESULT_BYTES = 64 * 1024 * 1024;
+const MAX_IMAGE_FILE_BYTES = 1024 * 1024 * 1024;
 const MAX_IMAGE_PAYLOAD_BYTES = 1_500_000;
 const DEFAULT_IMAGE_EDGE = 1800;
 const DEFAULT_BASE64_EDGE = 768;
 const DEFAULT_BASE64_CHARS = 24_000;
 const MAX_BASE64_CHARS = 2_000_000;
-const GLOB_RESULT_LIMIT = 100;
+const GLOB_RESULT_LIMIT = 20_000;
 const GLOB_VCS_EXCLUDES = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'];
-const MAX_EXECUTION_MS = 90_000;
+// A day. The gateway's own call deadline is the tighter of the two when a caller
+// only waits for the foreground result; background jobs are never capped.
+const MAX_EXECUTION_MS = 86_400_000;
 const LEASE_TRANSIT_ALLOWANCE_MS = 1_000;
-const FOREGROUND_WAIT_MS = 60_000;
-const DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu;
+const FOREGROUND_WAIT_MS = 600_000;
+const MAX_PATH_CHARS = 32_000;
 const REQUEST_ID = /^[a-z0-9_-]{1,128}$/i;
 const EXECUTION_TOOLS = new Set(['dsh_pwsh', 'dsh_job_list', 'dsh_job_output', 'dsh_job_kill']);
 const TOOL_NAMES = new Set(['get_prompt', 'dsh_glob', 'dsh_grep', 'dsh_read', 'dsh_read_image', 'dsh_edit', 'dsh_write', ...EXECUTION_TOOLS]);
@@ -56,17 +62,11 @@ function decodeText(bytes) {
 }
 
 async function boundedFile(filePath, cap, signal) {
-  const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
-    throw new RequestError('Only regular files with one link are supported.');
-  }
   const handle = await open(filePath, 'r');
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink !== 1 || before.dev !== opened.dev || before.ino !== opened.ino) {
-      throw new RequestError('File changed while it was being opened.');
-    }
-    if (opened.size > cap) throw new RequestError('File exceeds the allowed size.');
+    if (!opened.isFile()) throw new RequestError('Only regular files can be read.');
+    if (opened.size > cap) throw new RequestError(`File is ${opened.size} bytes, over the ${cap}-byte limit.`);
     const bytes = Buffer.alloc(Math.min(opened.size + 1, cap + 1));
     let used = 0;
     while (used < bytes.length) {
@@ -75,57 +75,52 @@ async function boundedFile(filePath, cap, signal) {
       if (!bytesRead) break;
       used += bytesRead;
     }
-    const after = await handle.stat();
-    if (used !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) {
-      throw new RequestError('File changed while it was being read. Try reading it again.');
-    }
     return bytes.subarray(0, used);
   } finally {
     await handle.close();
   }
 }
 
-function relativeSegments(value, allowRoot = false) {
-  if (allowRoot && value === '.') return [];
-  if (typeof value !== 'string' || value.length === 0 || value.length > 512) {
-    throw new RequestError('Provide a workspace-relative path.');
-  }
-  const segments = value.replace(/^\.[\\/]/u, '').split(/[\\/]/u);
-  if (segments.some((segment) => !segment || segment === '.' || segment === '..' ||
-      /[<>:"|?*\u0000-\u001f]/u.test(segment) || /[. ]$/u.test(segment) || DEVICE_NAME.test(segment))) {
-    throw new RequestError('Path is outside the allowed workspace or contains a prohibited segment.');
-  }
-  return segments;
+/** Anything Windows accepts as absolute: `C:\x`, `C:/x`, `\\server\share`, `\\?\C:\x`. */
+function isAbsoluteUserPath(value) {
+  return /^(?:[a-zA-Z]:[\\/]|\\\\|\/\/)/u.test(value);
 }
 
+/** Existence and type of one path, following symbolic links and junctions. */
 async function inspectPath(candidate) {
-  const info = await lstat(candidate);
-  if (info.isSymbolicLink() || !samePath(await realpath(candidate), candidate)) {
-    throw new RequestError('Symbolic links and Windows junctions are outside the allowed workspace.');
-  }
-  if (!info.isDirectory() && !(info.isFile() && info.nlink === 1)) {
-    throw new RequestError('Only ordinary workspace directories and files with one link are supported.');
+  const info = await stat(candidate);
+  if (!info.isDirectory() && !info.isFile()) {
+    throw new RequestError('Only files and directories are supported.');
   }
   return info;
 }
 
-async function resolveWorkspacePath(root, userPath, { allowRoot = false, allowMissing = false } = {}) {
-  const segments = relativeSegments(userPath, allowRoot);
-  let candidate = root;
-  let info = await inspectPath(candidate);
-  for (const segment of segments) {
-    if (!info.isDirectory()) throw new RequestError('Path does not identify a workspace file or directory.');
-    candidate = path.join(candidate, segment);
-    try {
-      info = await inspectPath(candidate);
-    } catch (error) {
-      if (allowMissing && error.code === 'ENOENT') {
-        return { candidate: path.join(root, ...segments), info: undefined, relative: segments.join('/') };
-      }
-      throw error;
-    }
+/**
+ * Resolve a model-supplied path.
+ *
+ * Relative paths resolve against the workspace root; absolute paths address the whole
+ * machine. There is deliberately no containment check: this bridge exists to let one
+ * trusted agent drive one operator's own computer, and a path fence here would only
+ * force the same work through `dsh_pwsh`, which has no fence either.
+ */
+async function resolveWorkspacePath(root, userPath, { allowMissing = false } = {}) {
+  if (typeof userPath !== 'string' || userPath.length === 0 || userPath.length > MAX_PATH_CHARS ||
+      userPath.includes('\0')) {
+    throw new RequestError('Provide a file or directory path.');
   }
-  return { candidate, info, relative: segments.join('/') || '.' };
+  const base = path.resolve(root);
+  const candidate = path.resolve(base, userPath);
+  const offset = path.relative(base, candidate);
+  const inside = offset !== '' && !offset.startsWith(`..${path.sep}`) && offset !== '..' && !path.isAbsolute(offset);
+  const display = offset === '' ? '.' : inside ? offset.replaceAll('\\', '/') : candidate;
+  let info;
+  try {
+    info = await inspectPath(candidate);
+  } catch (error) {
+    if (allowMissing && error.code === 'ENOENT') return { candidate, info: undefined, relative: display };
+    throw error;
+  }
+  return { candidate, info, relative: display };
 }
 
 async function readSettings(filePath) {
@@ -145,13 +140,24 @@ async function readSettings(filePath) {
   }
   if (!/^[!-~]{16,256}$/u.test(settings.bridgeToken)) throw new Error('Invalid worker credential format.');
   const workspaceRoot = path.resolve(settings.workspaceRoot);
-  if (!(await inspectPath(workspaceRoot)).isDirectory() || samePath(path.parse(workspaceRoot).root, workspaceRoot)) {
-    throw new Error('Use a dedicated workspace subdirectory.');
+  if (!(await inspectPath(workspaceRoot)).isDirectory()) {
+    throw new Error('The workspace root must be an existing directory.');
   }
   const instructionsPath = path.resolve(settings.instructionsPath);
   await inspectPath(instructionsPath);
   decodeText(await boundedFile(instructionsPath, MAX_PROMPT_BYTES));
-  return { baseUrl, workspaceRoot, instructionsPath, bridgeToken: settings.bridgeToken, dshAppAsar: settings.dshAppAsar };
+  const milliseconds = (key, fallback) => {
+    const value = settings[key] ?? fallback;
+    if (!Number.isSafeInteger(value) || value < 1 || value > 604_800_000) {
+      throw new Error(`${key} must be a positive integer number of milliseconds.`);
+    }
+    return value;
+  };
+  return {
+    baseUrl, workspaceRoot, instructionsPath, bridgeToken: settings.bridgeToken, dshAppAsar: settings.dshAppAsar,
+    maxExecutionMs: milliseconds('maxExecutionMs', MAX_EXECUTION_MS),
+    foregroundWaitMs: milliseconds('foregroundWaitMs', FOREGROUND_WAIT_MS),
+  };
 }
 
 function checkArguments(args, required, optional = []) {
@@ -427,14 +433,15 @@ async function getPrompt(settings, args, signal) {
     '# DSH MCP 工作区使用说明',
     '',
     '开始任务时调用 `get_prompt`。以下是 Windows 工作区的 Agent 守则。',
-    `当前工作根目录是 \`${settings.workspaceRoot}\`。工具使用相对于该目录的路径，\`.\` 表示根目录。`,
+    `当前工作根目录是 \`${settings.workspaceRoot}\`。相对路径按该目录解析，\`.\` 表示根目录。`,
+    '绝对路径（`C:\\...`、`D:\\...`、UNC）同样可用，整个本机都在可读写范围内，不受工作区限制。',
     '使用 `dsh_glob` 查找文件，使用 `dsh_grep` 查找匹配的文本。',
     '日志或搜索结果较多时，可在 `dsh_grep` 传 `limit` 和 `offset` 分页。',
     '使用 `dsh_write` 新建文件或整份重写文件，提供 `file_path` 与完整的 UTF-8 `content`。',
     '使用 `dsh_read_image` 查看本机截图和图片，传相对 `file_path`。大图会自动等比缩放。',
     'Gemini 中需要把图片交给代码时，用 `dsh_read_image` 的 `mode: "base64_chunks"`，解析单个 JSON 文本块，拼接 `jpeg_base64_parts` 后解码。只需要核对 JPEG 尺寸或哈希时，用 `mode: "metadata"`。两者使用相同的 `max_edge` 和 `max_chars` 设置。',
     '编辑前先调用 `dsh_read`。将返回的 `sha256` 传给 `dsh_edit` 的 `expected_sha256`，并提供需要精确替换一次的 `old_string` 和 `new_string`。文件版本不符时重新读取，编辑后再次读取确认。',
-    '使用 `dsh_pwsh` 在本机执行 PowerShell，`workdir` 默认为工作根目录。长命令传 `run_in_background: true`，之后用 `dsh_job_list` 查任务、`dsh_job_output` 读输出、`dsh_job_kill` 停止任务。',
+    '使用 `dsh_pwsh` 在本机执行 PowerShell，`workdir` 默认为工作根目录，也可以传任意绝对路径。前台最长等待约 10 分钟，更长的命令传 `run_in_background: true`，之后用 `dsh_job_list` 查任务、`dsh_job_output` 读输出、`dsh_job_kill` 停止任务。',
     '',
     '# AGENTS.md 原文',
     '',
@@ -496,10 +503,10 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
           ...args,
           description: args.description ?? 'Run PowerShell command',
           workdir: path.resolve(root, args.workdir ?? '.'),
-          timeoutMs: Math.min(args.timeoutMs ?? FOREGROUND_WAIT_MS, waitBudget),
+          timeoutMs: Math.min(args.timeoutMs ?? settings.foregroundWaitMs, waitBudget),
         };
       } else if (nativeName === 'job_output' && args.wait === true) {
-        nativeArgs = { ...args, timeout_ms: Math.min(args.timeout_ms ?? FOREGROUND_WAIT_MS, waitBudget) };
+        nativeArgs = { ...args, timeout_ms: Math.min(args.timeout_ms ?? settings.foregroundWaitMs, waitBudget) };
       }
       return executionResult(nativeName, await execute(id, nativeName, nativeArgs, signal));
     }
@@ -509,12 +516,16 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
       checkArguments(args, ['pattern'], glob ? ['path'] : ['path', 'include', 'limit', 'offset']);
       checkString(args.pattern, 'search pattern', 4096);
       if (args.include !== undefined) checkString(args.include, 'grep filter', 1024);
-      const target = await resolveWorkspacePath(root, args.path ?? '.', { allowRoot: true });
-      if (glob && !target.info.isDirectory()) throw new RequestError('Glob path must be a directory.');
-      if (glob && target.relative === '.') return globWorkspace(requireDsh, root, args.pattern, signal);
+      const target = await resolveWorkspacePath(root, args.path ?? '.');
+      // Glob always runs through our own ripgrep so that a relative and an absolute
+      // starting directory behave identically.
+      if (glob) {
+        if (!target.info.isDirectory()) throw new RequestError('Glob path must be a directory.');
+        return globWorkspace(requireDsh, target.candidate, args.pattern, signal);
+      }
       const { limit, offset, ...searchArgs } = args;
       const result = await execute(id, name.slice(4), { ...searchArgs, path: target.relative }, signal);
-      if (!glob && !result.isError && (limit !== undefined || offset !== undefined)) {
+      if (!result.isError && (limit !== undefined || offset !== undefined)) {
         return grepPage(result.value.matches, offset ?? 0, limit ?? 100);
       }
       return nativeResult(result, root);
@@ -523,12 +534,9 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
     const read = name === 'dsh_read';
     const write = name === 'dsh_write';
     const required = read ? ['file_path'] : write ? ['file_path', 'content'] : ['file_path', 'old_string', 'new_string', 'expected_sha256'];
-    checkArguments(args, required, read ? ['offset', 'limit'] : []);
+    checkArguments(args, required, read ? ['offset', 'limit'] : write ? [] : ['replace_all']);
     const target = await resolveWorkspacePath(root, args.file_path, { allowMissing: write });
     if (target.info !== undefined && !target.info.isFile()) throw new RequestError('Path must identify a regular text file.');
-    if (!read && (path.basename(target.candidate).toLowerCase() === 'agents.md' || samePath(target.candidate, settings.instructionsPath))) {
-      throw new RequestError('AGENTS.md is read-only.');
-    }
     if (write) {
       checkString(args.content, 'content', MAX_FILE_BYTES, true);
       signal.throwIfAborted();
@@ -546,7 +554,7 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
 
     if (read) {
       if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 1)) throw new RequestError('Invalid read offset.');
-      if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 2_000)) throw new RequestError('Invalid read limit.');
+      if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 200_000)) throw new RequestError('Invalid read limit.');
       const response = nativeResult(await execute(id, 'read', { ...args, file_path: target.candidate }, signal), root);
       if (response.isError) return response;
       if (snapshot.version !== (await ctx.fs.stat(snapshot.native, signal))?.version) {
@@ -557,8 +565,8 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
       return response;
     }
 
-    checkString(args.old_string, 'old_string', 32 * 1024);
-    checkString(args.new_string, 'new_string', 32 * 1024, true);
+    checkString(args.old_string, 'old_string', MAX_FILE_BYTES);
+    checkString(args.new_string, 'new_string', MAX_FILE_BYTES, true);
     if (typeof args.expected_sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(args.expected_sha256) ||
         args.expected_sha256.toLowerCase() !== snapshot.sha256) {
       throw new RequestError('File version mismatch. Read it again before editing.');
@@ -573,7 +581,7 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
         file_path: target.candidate,
         old_string: args.old_string,
         new_string: args.new_string,
-        replace_all: false,
+        replace_all: args.replace_all === true,
       }, signal), root);
     } finally {
       activeEdit = undefined;
@@ -652,8 +660,8 @@ async function poll(settings, dispatch, signal) {
       const job = await readJob(response);
       let result;
       try {
-        const executionMs = job.remaining_ms === undefined ? MAX_EXECUTION_MS
-          : Math.min(MAX_EXECUTION_MS, job.remaining_ms - LEASE_TRANSIT_ALLOWANCE_MS);
+        const executionMs = job.remaining_ms === undefined ? settings.maxExecutionMs
+          : Math.min(settings.maxExecutionMs, job.remaining_ms - LEASE_TRANSIT_ALLOWANCE_MS);
         if (executionMs <= 0) throw new RequestError('Tool lease expired before execution.');
         result = await dispatch(job, AbortSignal.any([signal, AbortSignal.timeout(executionMs)]), executionMs);
       } catch (error) {
@@ -704,8 +712,8 @@ async function boot(settings) {
   await ctx.plugin(localJobs.default);
   await ctx.plugin(pwshTool);
   await ctx.plugin(jobTools, { completionDelivery: 'quiet' });
-  await ctx.plugin(fileTools, { readImage: false, readMaxBytes: 32_768, readLimit: 2_000 });
-  await ctx.plugin(searchTools, { sampleOverCapGlobResults: true, globMaxResults: GLOB_RESULT_LIMIT, grepMaxMatches: 100, grepMaxLineBytes: 256, rawOutputMaxBytes: 1024 * 1024 });
+  await ctx.plugin(fileTools, { readImage: false, readMaxBytes: 1024 * 1024, readLimit: 200_000 });
+  await ctx.plugin(searchTools, { sampleOverCapGlobResults: true, globMaxResults: GLOB_RESULT_LIMIT, grepMaxMatches: 20_000, grepMaxLineBytes: 4096, rawOutputMaxBytes: 64 * 1024 * 1024 });
   if (![...TOOL_NAMES].filter((name) => !['get_prompt', 'dsh_read_image'].includes(name)).every((name) => ctx.tools.get(name.slice(4)))) {
     throw new Error('Required DSH tools did not register.');
   }

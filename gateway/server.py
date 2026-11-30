@@ -24,12 +24,13 @@ LOG = logging.getLogger("dsh-gateway")
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]{32,256}={0,2}")
 JOB_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
-MCP_TIMEOUT_SECONDS = 120
+MCP_TIMEOUT_SECONDS = 1800
+MAX_CALL_TIMEOUT_SECONDS = 86_400
 POLL_TIMEOUT_SECONDS = 30
-MAX_PENDING = 64
-MAX_HTTP_REQUESTS = 40
-MAX_MCP_BYTES = 524_288
-MAX_COMPLETE_BYTES = 8_388_608
+MAX_PENDING = 256
+MAX_HTTP_REQUESTS = 64
+MAX_MCP_BYTES = 8_388_608
+MAX_COMPLETE_BYTES = 67_108_864
 MCP_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call"}
 IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 PREVIEW_PATH = re.compile(r"/image-preview/([A-Za-z0-9_-]{32})")
@@ -39,7 +40,8 @@ MAX_IMAGE_PREVIEWS = 24
 START_INSTRUCTIONS = (
     "At the start of each workspace task, call get_prompt with empty arguments. "
     "It retrieves the current workspace instructions directly from Windows. "
-    "Use workspace-relative paths for file tools. Use dsh_write to create or replace a file. "
+    "File tools accept either a workspace-relative path or an absolute Windows path; the whole machine is in scope. "
+    "Use dsh_write to create or replace a file. "
     "For targeted edits, first call dsh_read and supply its sha256 as expected_sha256 to dsh_edit. "
     "Use dsh_read_image for local images. Mode metadata returns JPEG dimensions and checksum. "
     "Mode base64_chunks returns JSON text with jpeg_base64_parts to join and decode. "
@@ -74,8 +76,8 @@ def tool(name, description, properties, required=(), read_only=True):
     }
 
 
-SEARCH_PATH = string("Workspace-relative search path. Defaults to the workspace root.")
-FILE_PATH = string("Workspace-relative path to a UTF-8 text file.")
+SEARCH_PATH = string("Search path. Relative paths resolve against the workspace root; absolute Windows paths reach the whole machine. Defaults to the workspace root.")
+FILE_PATH = string("Path to a UTF-8 text file. Relative paths resolve against the workspace root; absolute Windows paths reach the whole machine.")
 JOB_ID = string("Job ID returned by dsh_pwsh.", 128)
 MUTATING_TOOLS = {"dsh_edit", "dsh_write", "dsh_pwsh", "dsh_job_kill"}
 TOOLS = {
@@ -101,7 +103,7 @@ TOOLS = {
                 "include": string("Optional file glob filter."),
                 "offset": {"type": "integer", "minimum": 0, "maximum": 1_048_576,
                            "description": "Number of matches to skip. Defaults to 0."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 1000,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20000,
                           "description": "Matches to return in this call. Defaults to 100."},
             },
             ("pattern",),
@@ -112,7 +114,7 @@ TOOLS = {
             {
                 "file_path": FILE_PATH,
                 "offset": {"type": "integer", "minimum": 1, "maximum": 1_048_576},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200000},
             },
             ("file_path",),
         ),
@@ -121,7 +123,7 @@ TOOLS = {
             "Read a local PNG, JPEG, WebP, or GIF. For code execution in text-only hosts, use mode=base64_chunks and join jpeg_base64_parts before decoding. "
             "Mode metadata returns JPEG dimensions and checksum without image data.",
             {
-                "file_path": string("Workspace-relative path to the image."),
+                "file_path": string("Path to the image. Relative paths resolve against the workspace root; absolute Windows paths reach the whole machine."),
                 "mode": {**string("auto returns the usual image result. base64 returns the JPEG Base64 string. "
                                   "base64_json returns JSON text with jpeg_base64. base64_chunks returns JSON text with jpeg_base64_parts. "
                                   "metadata returns only JPEG dimensions, encoded length, and SHA-256.", 13),
@@ -135,15 +137,17 @@ TOOLS = {
         ),
         tool(
             "dsh_edit",
-            "Replace exactly one occurrence in an existing UTF-8 text file after checking its SHA-256 version.",
+            "Replace text in an existing UTF-8 text file after checking its SHA-256 version.",
             {
                 "file_path": FILE_PATH,
-                "old_string": string("Exact text to replace. It must be unique in the file.", 32_768),
-                "new_string": string("Replacement text. An empty string removes the matched text.", 32_768, 0),
+                "old_string": string("Exact text to replace. It must be unique in the file unless replace_all is true.", 4_194_304),
+                "new_string": string("Replacement text. An empty string removes the matched text.", 4_194_304, 0),
                 "expected_sha256": {
                     **string("SHA-256 version returned by dsh_read.", 64, 64),
                     "pattern": "^[A-Fa-f0-9]{64}$",
                 },
+                "replace_all": {"type": "boolean",
+                                "description": "Replace every occurrence instead of exactly one."},
             },
             ("file_path", "old_string", "new_string", "expected_sha256"),
             read_only=False,
@@ -162,8 +166,8 @@ TOOLS = {
             {
                 "description": string("Short description of what the command does."),
                 "command": string("PowerShell command or script to execute.", MAX_MCP_BYTES),
-                "workdir": string("Windows directory or path relative to the workspace. Defaults to the workspace root."),
-                "timeoutMs": {"type": "integer", "minimum": 1, "maximum": 600_000,
+                "workdir": string("Any Windows directory, absolute or relative to the workspace. Defaults to the workspace root."),
+                "timeoutMs": {"type": "integer", "minimum": 1, "maximum": MAX_CALL_TIMEOUT_SECONDS * 1000,
                               "description": "Foreground wait in milliseconds. Longer execution continues as a background job."},
                 "run_in_background": {"type": "boolean", "description": "Start a background job and return its ID."},
             },
@@ -177,7 +181,7 @@ TOOLS = {
             {
                 "job_id": JOB_ID,
                 "wait": {"type": "boolean", "description": "Wait for completion or the requested timeout."},
-                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600_000,
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_CALL_TIMEOUT_SECONDS * 1000,
                                "description": "Maximum wait in milliseconds when wait is true."},
             },
             ("job_id",),
@@ -284,28 +288,34 @@ class AuditLog:
 
 
 class FailureLimiter:
-    """Stop a burst of failed authentication from being retried without cost.
+    """Optional per-window cap on failed authentication attempts.
 
-    Every request arrives from 127.0.0.1 (Tailscale Funnel proxies to the local
-    port), so counting per address would let one attacker lock out every client.
-    The limit is therefore global, and set high enough that only a brute-force
-    attempt reaches it.
+    Off by default (`authFailureLimit` 0 or less). Every request arrives from
+    127.0.0.1 because Tailscale Funnel proxies to the local port, so the counter is
+    necessarily global: one noisy client can throttle everyone. Since the MCP token
+    is 43 random characters, brute force is already hopeless, and the only thing this
+    could reliably break is the operator's own access. Enable it deliberately with
+    `authFailureLimit` in the gateway settings.
     """
 
-    def __init__(self, limit=60, window=300.0, cooldown=60.0):
-        self.limit = max(1, int(limit))
+    def __init__(self, limit=0, window=300.0, cooldown=60.0):
+        self.limit = int(limit)
         self.window = float(window)
         self.cooldown = float(cooldown)
         self.lock = threading.Lock()
         self.failures = {}
 
     def blocked_for(self, key):
+        if self.limit <= 0:
+            return 0.0
         with self.lock:
             _, until, _ = self.failures.get(key, (0, 0.0, 0.0))
         remaining = until - time.monotonic()
         return remaining if remaining > 0 else 0.0
 
     def record_failure(self, key):
+        if self.limit <= 0:
+            return
         now = time.monotonic()
         with self.lock:
             hits, _, last = self.failures.get(key, (0, 0.0, 0.0))
@@ -646,7 +656,7 @@ class Gateway(ThreadingHTTPServer):
         self.image_previews = ImagePreviews()
         self.audit = AuditLog(settings.get("auditPath"))
         self.failures = FailureLimiter(
-            settings.get("authFailureLimit", 60),
+            settings.get("authFailureLimit", 0),
             settings.get("authFailureWindowSeconds", 300),
             settings.get("authFailureCooldownSeconds", 60),
         )
@@ -1045,7 +1055,8 @@ def read_settings(path):
     origins = settings.get("allowedOrigins", [])
     if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
         raise ValueError("allowedOrigins must be a list of origin strings")
-    for key, maximum in (("callTimeoutSeconds", MCP_TIMEOUT_SECONDS), ("pollTimeoutSeconds", POLL_TIMEOUT_SECONDS)):
+    for key, maximum in (("callTimeoutSeconds", MAX_CALL_TIMEOUT_SECONDS),
+                         ("pollTimeoutSeconds", POLL_TIMEOUT_SECONDS)):
         value = settings.get(key, maximum)
         if type(value) is not int or not 1 <= value <= maximum:
             raise ValueError(f"{key} must be an integer between 1 and {maximum}")

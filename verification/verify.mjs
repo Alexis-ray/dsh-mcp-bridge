@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -168,12 +170,37 @@ async function verifyFileTools(client, settings) {
   const stale = await call(client, 'dsh_edit', { file_path: fileArg, old_string: afterMarker, new_string: 'stale-edit-must-fail', expected_sha256: version });
   requireCheck(stale.isError === true && /sha|version|lock|stale|changed|版本|冲突/i.test(asText(stale)), '过期 SHA-256 未得到明确拒绝');
 
-  const outside = await call(client, 'dsh_read', { file_path: `../${fileName}` });
-  requireCheck(outside.isError === true && /path|directory|workspace|路径|目录|范围|越界/i.test(asText(outside)), '读取工作区外的文件未得到明确拒绝');
-  const absolute = await call(client, 'dsh_read', { file_path: filePath });
-  requireCheck(absolute.isError === true && /path|directory|workspace|absolute|路径|目录|绝对/i.test(asText(absolute)), 'Windows 绝对路径未得到明确拒绝');
-  requireCheck((await readFile(filePath, 'utf8')) === expected, '拒绝测试后本机文件的内容发生变化');
-  console.log('PASS 拒绝过期 SHA-256、目录外路径和 Windows 绝对路径，落盘内容核对一致');
+  const outsideDir = join(tmpdir(), `dsh-mcp-outside-${marker}`);
+  const outsideFile = join(outsideDir, 'absolute.txt');
+  const outsideText = `outside-workspace-${marker}\n`;
+  try {
+    const createdOutside = await call(client, 'dsh_write', { file_path: outsideFile, content: outsideText });
+    requireCheck(!createdOutside.isError && await readFile(outsideFile, 'utf8') === outsideText,
+      '工作区外绝对路径写入未落地');
+    const outsideRead = await call(client, 'dsh_read', { file_path: outsideFile });
+    requireCheck(!outsideRead.isError && asText(outsideRead).includes(outsideText.trim()),
+      '工作区外绝对路径读取应被允许');
+    const outsideEdit = await call(client, 'dsh_edit', {
+      file_path: outsideFile, old_string: `outside-workspace-${marker}`, new_string: `outside-edited-${marker}`,
+      expected_sha256: outsideRead.structuredContent?.sha256,
+    });
+    requireCheck(!outsideEdit.isError && (await readFile(outsideFile, 'utf8')).includes(`outside-edited-${marker}`),
+      '工作区外文件的 SHA 保护编辑应被允许');
+    const outsideGlob = await call(client, 'dsh_glob', { path: outsideDir, pattern: '*.txt' });
+    requireCheck(!outsideGlob.isError && asText(outsideGlob).includes('absolute.txt'),
+      '工作区外绝对路径 glob 应被允许');
+    console.log('PASS 绝对路径可读写工作区之外的任意位置');
+  } finally {
+    if (existsSync(outsideDir)) {
+      await call(client, 'dsh_pwsh', {
+        command: `Remove-Item -LiteralPath '${outsideDir}' -Recurse -Force`,
+        description: 'Remove bridge verification fixture',
+      });
+    }
+  }
+  requireCheck(!existsSync(outsideDir), '工作区外验收目录未能清理');
+  requireCheck((await readFile(filePath, 'utf8')) === expected, '越界测试后本机文件的内容发生变化');
+  console.log('PASS 拒绝过期 SHA-256，落盘内容核对一致');
   return { parent, relativeParent };
 }
 

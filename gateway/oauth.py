@@ -242,7 +242,7 @@ class OAuthService:
         if not isinstance(self.owner_code_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", self.owner_code_hash):
             raise ValueError("Invalid OAuth owner approval code hash")
         self.consent_key = secrets.token_bytes(32)
-        self.register_limit = max(1, int(config.get("registrationsPerHour", 30)))
+        self.register_limit = int(config.get("registrationsPerHour", 600))
         self.register_log = {}
         self.register_lock = threading.Lock()
         self.db_path = config.get("dbPath")
@@ -346,12 +346,14 @@ class OAuthService:
         })
 
     def throttle_registration(self, handler):
-        """Bound how fast one address can mint clients.
+        """Optionally bound how fast one address can mint clients.
 
-        Registration is unauthenticated by design, so without a cap a burst can
-        reach MAX_CLIENTS and evict a client that is already linked, breaking a
-        working caller.
+        Set `registrationsPerHour` to 0 to disable. The cap exists because a burst
+        can reach MAX_CLIENTS and evict a client that is already linked, breaking a
+        working caller; it is not a way to restrict what a linked client may do.
         """
+        if self.register_limit <= 0:
+            return
         address = handler.client_address[0]
         now = int(time.time())
         with self.register_lock:
