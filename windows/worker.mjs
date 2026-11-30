@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -7,10 +8,10 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_PROMPT_BYTES = 64 * 1024;
-const MAX_JOB_BYTES = 6 * 128 * 1024 + 1024;
-const MAX_RESULT_BYTES = 2 * 1024 * 1024;
+const MAX_JOB_BYTES = 4 * 1024 * 1024 + 1024;
+const MAX_RESULT_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_IMAGE_PAYLOAD_BYTES = 1_500_000;
 const DEFAULT_IMAGE_EDGE = 1800;
@@ -19,9 +20,9 @@ const DEFAULT_BASE64_CHARS = 24_000;
 const MAX_BASE64_CHARS = 2_000_000;
 const GLOB_RESULT_LIMIT = 100;
 const GLOB_VCS_EXCLUDES = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'];
-const MAX_EXECUTION_MS = 32_000;
+const MAX_EXECUTION_MS = 90_000;
 const LEASE_TRANSIT_ALLOWANCE_MS = 1_000;
-const FOREGROUND_WAIT_MS = 20_000;
+const FOREGROUND_WAIT_MS = 60_000;
 const DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu;
 const REQUEST_ID = /^[a-z0-9_-]{1,128}$/i;
 const EXECUTION_TOOLS = new Set(['dsh_pwsh', 'dsh_job_list', 'dsh_job_output', 'dsh_job_kill']);
@@ -674,8 +675,14 @@ async function poll(settings, dispatch, signal) {
 }
 
 async function boot(settings) {
-  const bundleRoot = path.join(settings.dshAppAsar, 'dsh', 'node_modules', '@deepseek-ai');
-  const requireDsh = createRequire(pathToFileURL(path.join(settings.dshAppAsar, 'dsh', 'package.json')));
+  const legacyBundle = path.join(settings.dshAppAsar, 'dsh', 'node_modules', '@deepseek-ai');
+  const bundleRoot = existsSync(legacyBundle)
+    ? legacyBundle
+    : path.join(settings.dshAppAsar, 'node_modules', '@deepseek-ai');
+  const legacyManifest = path.join(settings.dshAppAsar, 'dsh', 'package.json');
+  const requireDsh = createRequire(pathToFileURL(existsSync(legacyManifest)
+    ? legacyManifest
+    : path.join(settings.dshAppAsar, 'package.json')));
   const load = (name) => import(pathToFileURL(path.join(bundleRoot, name, 'lib', 'index.js')).href);
   const [cordis, systemPrompt, runtime, localFs, localSubprocess, fileTools, searchTools,
     localPwsh, shellEnv, localJobs, pwshTool, jobTools] = await Promise.all([

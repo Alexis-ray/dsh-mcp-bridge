@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import uuid
@@ -23,12 +24,12 @@ LOG = logging.getLogger("dsh-gateway")
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]{32,256}={0,2}")
 JOB_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
-MCP_TIMEOUT_SECONDS = 45
-POLL_TIMEOUT_SECONDS = 20
-MAX_PENDING = 16
+MCP_TIMEOUT_SECONDS = 120
+POLL_TIMEOUT_SECONDS = 30
+MAX_PENDING = 64
 MAX_HTTP_REQUESTS = 40
-MAX_MCP_BYTES = 131_072
-MAX_COMPLETE_BYTES = 2_097_152
+MAX_MCP_BYTES = 524_288
+MAX_COMPLETE_BYTES = 8_388_608
 MCP_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call"}
 IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 PREVIEW_PATH = re.compile(r"/image-preview/([A-Za-z0-9_-]{32})")
@@ -228,15 +229,120 @@ class Job:
     deadline: float
     leased: bool = False
     result: dict | None = None
+    orphan: bool = False
+
+
+class JobStore:
+    """Persists queued jobs so a gateway restart does not silently drop work."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.lock = threading.Lock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                created REAL NOT NULL,
+                expires REAL NOT NULL,
+                leased INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT,
+                finished REAL
+            )"""
+        )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status)")
+        self.conn.commit()
+        self.purge()
+
+    def add(self, job, call_timeout):
+        now = time.time()
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO jobs(id,name,arguments,created,expires,leased,status) VALUES(?,?,?,?,?,0,'pending')",
+                (job.id, job.name, json.dumps(job.arguments, separators=(",", ":")), now, now + call_timeout),
+            )
+            self.conn.commit()
+
+    def lease(self, job_id):
+        with self.lock:
+            self.conn.execute("UPDATE jobs SET leased=1, status='leased' WHERE id=?", (job_id,))
+            self.conn.commit()
+
+    def finish(self, job_id, result, status):
+        payload = None
+        if result is not None:
+            text = json.dumps(result, separators=(",", ":"))
+            if len(text) > 1_048_576:
+                text = json.dumps({"truncated": True, "bytes": len(text)}, separators=(",", ":"))
+            payload = text
+        with self.lock:
+            self.conn.execute(
+                "UPDATE jobs SET result=?, status=?, finished=? WHERE id=?",
+                (payload, status, time.time(), job_id),
+            )
+            self.conn.commit()
+
+    def unfinished(self):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id, name, arguments FROM jobs "
+                "WHERE status IN ('pending','leased') AND created > ? ORDER BY created",
+                (time.time() - 86_400,),
+            ).fetchall()
+        return [{"id": row[0], "name": row[1], "arguments": row[2]} for row in rows]
+
+    def purge(self, days=7, keep=500):
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM jobs WHERE status IN ('done','timeout') AND finished < ?",
+                (time.time() - days * 86_400,),
+            )
+            self.conn.execute(
+                "DELETE FROM jobs WHERE id NOT IN (SELECT id FROM jobs ORDER BY created DESC LIMIT ?)",
+                (keep,),
+            )
+            self.conn.commit()
 
 
 class JobQueue:
-    def __init__(self, call_timeout=MCP_TIMEOUT_SECONDS, poll_timeout=POLL_TIMEOUT_SECONDS):
+    def __init__(self, call_timeout=MCP_TIMEOUT_SECONDS, poll_timeout=POLL_TIMEOUT_SECONDS, db_path=None):
         self.call_timeout = call_timeout
         self.poll_timeout = poll_timeout
         self.condition = threading.Condition()
         self.pending = {}
         self.last_poll = None
+        self.store = JobStore(db_path) if db_path else None
+        if self.store is not None:
+            self._restore()
+
+    def _restore(self):
+        try:
+            rows = self.store.unfinished()
+        except (sqlite3.Error, OSError):
+            LOG.exception("Could not restore persisted jobs")
+            return
+        now = time.monotonic()
+        for row in rows:
+            try:
+                arguments = json.loads(row["arguments"])
+            except ValueError:
+                continue
+            if not isinstance(arguments, dict):
+                continue
+            job = Job(row["id"], row["name"], arguments, now + self.call_timeout, orphan=True)
+            self.pending[job.id] = job
+        if rows:
+            LOG.info("restored %d unfinished jobs from %s", len(rows), self.store.path)
+
+    def _persist(self, write, *args):
+        if self.store is None:
+            return
+        try:
+            write(*args)
+        except (sqlite3.Error, OSError):
+            LOG.exception("Could not persist job state")
 
     def execute(self, name, arguments):
         started = time.monotonic()
@@ -250,12 +356,14 @@ class JobQueue:
 
             job = Job(uuid.uuid4().hex, name, arguments, started + self.call_timeout)
             self.pending[job.id] = job
+            self._persist(self.store.add, job, self.call_timeout)
             self.condition.notify_all()
             try:
                 while job.result is None:
                     remaining = job.deadline - time.monotonic()
                     if remaining <= 0:
                         LOG.info("%s %s timeout", job.id, job.name)
+                        self._persist(self.store.finish, job.id, None, "timeout")
                         if job.leased and name in MUTATING_TOOLS:
                             return tool_error("The Windows operation timed out after delivery. Check its result before retrying.")
                         return tool_error("Windows executor call timed out.")
@@ -269,11 +377,16 @@ class JobQueue:
         deadline = time.monotonic() + self.poll_timeout
         with self.condition:
             self.last_poll = time.monotonic()
+            now = time.monotonic()
+            for stale in [job for job in self.pending.values() if job.orphan and job.deadline <= now]:
+                self.pending.pop(stale.id, None)
+                self._persist(self.store.finish, stale.id, None, "timeout")
             while True:
                 now = time.monotonic()
                 for job in self.pending.values():
                     if not job.leased and job.deadline > now:
                         job.leased = True
+                        self._persist(self.store.lease, job.id)
                         # The executor uses the gateway's remaining budget for this lease.
                         return {
                             "id": job.id,
@@ -290,6 +403,9 @@ class JobQueue:
             job = self.pending.get(job_id)
             if job is not None and job.leased and job.result is None and job.deadline > time.monotonic():
                 job.result = result
+                self._persist(self.store.finish, job.id, result, "done")
+                if job.orphan:
+                    self.pending.pop(job.id, None)
                 self.condition.notify_all()
 
 
@@ -368,6 +484,7 @@ class Gateway(ThreadingHTTPServer):
         self.jobs = JobQueue(
             settings.get("callTimeoutSeconds", MCP_TIMEOUT_SECONDS),
             settings.get("pollTimeoutSeconds", POLL_TIMEOUT_SECONDS),
+            settings.get("jobsDbPath"),
         )
         self.request_slots = threading.BoundedSemaphore(MAX_HTTP_REQUESTS)
         super().__init__(address, Handler)
@@ -483,24 +600,67 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(403, {"error": "Origin not allowed"})
         return False
 
+    def read_chunked(self, maximum):
+        chunks = []
+        total = 0
+        while True:
+            line = self.rfile.readline(1024)
+            if not line:
+                raise ValueError("incomplete chunk header")
+            size_text = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError:
+                raise ValueError("invalid chunk size")
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline(1024)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            total += size
+            if total > maximum:
+                raise ValueError("body too large")
+            chunk = self.rfile.read(size)
+            if len(chunk) != size:
+                raise ValueError("incomplete chunk")
+            chunks.append(chunk)
+            self.rfile.read(2)
+        return b"".join(chunks)
+
     def body(self, maximum):
-        lengths = self.headers.get_all("Content-Length", [])
-        if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
-            self.respond(400, {"error": "Content-Length is required"})
+        transfer = self.headers.get("Transfer-Encoding")
+        if transfer is not None and transfer.strip().lower() != "chunked":
+            self.respond(400, {"error": "Unsupported transfer encoding"})
             return None
-        length = int(lengths[0])
-        if length > maximum:
-            self.respond(413, {"error": "Request body too large"})
-            return None
+        if transfer is None:
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
+                self.respond(400, {"error": "Content-Length is required"})
+                return None
+            length = int(lengths[0])
+            if length > maximum:
+                self.respond(413, {"error": "Request body too large"})
+                return None
+            try:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError("incomplete body")
+            except (ValueError, OSError):
+                self.respond(400, {"error": "Invalid body"})
+                return None
+        else:
+            try:
+                raw = self.read_chunked(maximum)
+            except (ValueError, OSError):
+                self.respond(400, {"error": "Invalid chunked body"})
+                return None
         if self.headers.get_content_type() != "application/json":
             self.respond(415, {"error": "Expected application/json"})
             return None
         try:
-            raw = self.rfile.read(length)
-            if len(raw) != length:
-                raise ValueError("incomplete body")
             return (json.loads(raw.decode("utf-8"), parse_constant=reject_constant),)
-        except (ValueError, RecursionError, OSError):
+        except (ValueError, RecursionError):
             self.respond(400, {"error": "Invalid JSON body"})
             return None
 
@@ -697,6 +857,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
         settings = read_settings(args.settings)
+        settings["jobsDbPath"] = str(args.settings.parent / "jobs.sqlite3")
         with Gateway(("127.0.0.1", args.port), settings) as gateway:
             LOG.info("Listening on 127.0.0.1:%s", gateway.server_port)
             gateway.serve_forever()
