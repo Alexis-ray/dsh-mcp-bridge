@@ -270,13 +270,17 @@ class JobStore:
             self.conn.execute("UPDATE jobs SET leased=1, status='leased' WHERE id=?", (job_id,))
             self.conn.commit()
 
+    @staticmethod
+    def _result_payload(result):
+        if result is None:
+            return None
+        text = json.dumps(result, separators=(",", ":"))
+        if len(text) > 1_048_576:
+            text = json.dumps({"truncated": True, "bytes": len(text)}, separators=(",", ":"))
+        return text
+
     def finish(self, job_id, result, status):
-        payload = None
-        if result is not None:
-            text = json.dumps(result, separators=(",", ":"))
-            if len(text) > 1_048_576:
-                text = json.dumps({"truncated": True, "bytes": len(text)}, separators=(",", ":"))
-            payload = text
+        payload = self._result_payload(result)
         with self.lock:
             self.conn.execute(
                 "UPDATE jobs SET result=?, status=?, finished=? WHERE id=?",
@@ -284,24 +288,54 @@ class JobStore:
             )
             self.conn.commit()
 
+    def finish_late(self, job_id, result):
+        """Record a result that arrived after the caller already timed out.
+
+        The executor did the work either way; keeping it makes the outcome
+        auditable instead of leaving a NULL result behind.
+        """
+        payload = self._result_payload(result)
+        with self.lock:
+            cursor = self.conn.execute(
+                "UPDATE jobs SET result=?, status='done_late', finished=? "
+                "WHERE id=? AND status IN ('timeout','abandoned')",
+                (payload, time.time(), job_id),
+            )
+            self.conn.commit()
+            return cursor.rowcount
+
     def unfinished(self):
         with self.lock:
             rows = self.conn.execute(
-                "SELECT id, name, arguments FROM jobs "
+                "SELECT id, name, arguments, leased FROM jobs "
                 "WHERE status IN ('pending','leased') AND created > ? ORDER BY created",
                 (time.time() - 86_400,),
             ).fetchall()
-        return [{"id": row[0], "name": row[1], "arguments": row[2]} for row in rows]
+        return [
+            {"id": row[0], "name": row[1], "arguments": row[2], "leased": bool(row[3])}
+            for row in rows
+        ]
 
     def purge(self, days=7, keep=500):
+        cutoff = time.time() - days * 86_400
+        finished = "('done','timeout','abandoned','done_late')"
         with self.lock:
             self.conn.execute(
-                "DELETE FROM jobs WHERE status IN ('done','timeout') AND finished < ?",
-                (time.time() - days * 86_400,),
+                "DELETE FROM jobs WHERE status IN " + finished + " AND finished < ?",
+                (cutoff,),
             )
+            # Only finished rows count against the row cap. Deleting by age alone
+            # would drop an active job whose result the caller is still waiting for.
             self.conn.execute(
-                "DELETE FROM jobs WHERE id NOT IN (SELECT id FROM jobs ORDER BY created DESC LIMIT ?)",
+                "DELETE FROM jobs WHERE status IN " + finished
+                + " AND id NOT IN (SELECT id FROM jobs WHERE status IN " + finished
+                + " ORDER BY created DESC LIMIT ?)",
                 (keep,),
+            )
+            # A job stuck in pending/leased past the retention window can never run.
+            self.conn.execute(
+                "DELETE FROM jobs WHERE status IN ('pending','leased') AND created < ?",
+                (cutoff,),
             )
             self.conn.commit()
 
@@ -331,6 +365,13 @@ class JobQueue:
                 continue
             if not isinstance(arguments, dict):
                 continue
+            if row.get("leased"):
+                # The executor may already have run this job before the restart.
+                # Re-dispatching it would duplicate mutating side effects (a file written
+                # twice, a command executed twice), so record it as abandoned instead.
+                self._persist(self.store.finish, row["id"], None, "abandoned")
+                LOG.warning("abandoned leased job %s after restart", row["id"])
+                continue
             job = Job(row["id"], row["name"], arguments, now + self.call_timeout, orphan=True)
             self.pending[job.id] = job
         if rows:
@@ -338,11 +379,12 @@ class JobQueue:
 
     def _persist(self, write, *args):
         if self.store is None:
-            return
+            return None
         try:
-            write(*args)
+            return write(*args)
         except (sqlite3.Error, OSError):
             LOG.exception("Could not persist job state")
+            return None
 
     def execute(self, name, arguments):
         started = time.monotonic()
@@ -399,6 +441,7 @@ class JobQueue:
                 self.condition.wait(deadline - now)
 
     def complete(self, job_id, result):
+        late = False
         with self.condition:
             job = self.pending.get(job_id)
             if job is not None and job.leased and job.result is None and job.deadline > time.monotonic():
@@ -407,6 +450,16 @@ class JobQueue:
                 if job.orphan:
                     self.pending.pop(job.id, None)
                 self.condition.notify_all()
+            else:
+                late = True
+        if late and self.store is not None:
+            # The caller already got a timeout, but the executor still did the work.
+            # Keep the result so the outcome stays auditable instead of being dropped.
+            stored = self._persist(self.store.finish_late, job_id, result)
+            if stored:
+                LOG.info("%s stored late result after timeout", job_id)
+            else:
+                LOG.warning("%s result arrived for an unknown or already stored job", job_id)
 
 
 def validate_result(result):
