@@ -80,6 +80,26 @@ class RestoreTest(unittest.TestCase):
             self.assertFalse(restarted.pending[job.id].leased)
             close(first, restarted)
 
+    def test_old_leased_job_is_abandoned_on_startup(self):
+        """复核 BUG-1:leased 行超过 1 天后既不被 restore 看见也不被 purge 清理,
+        会以 leased 状态僵在库里。建库时应当无条件收尾。"""
+        with temp_db() as db:
+            store = server.JobStore(db)
+            old_id = uuid.uuid4().hex
+            two_days = time.time() - 2 * 86_400
+            with store.lock:
+                store.conn.execute(
+                    "INSERT INTO jobs(id,name,arguments,created,expires,leased,status)"
+                    " VALUES(?,?,?,?,?,1,'leased')",
+                    (old_id, "dsh_write", "{}", two_days, two_days + 120),
+                )
+                store.conn.commit()
+
+            reopened = server.JobStore(db)  # 模拟进程重启
+
+            self.assertEqual(status_of(reopened, old_id), "abandoned")
+            close(store, reopened)
+
 
 class PurgeTest(unittest.TestCase):
     def _seed(self, store, count, status, created):
@@ -115,6 +135,33 @@ class PurgeTest(unittest.TestCase):
                              "活跃任务不得因行数上限被删除")
             total = store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
             self.assertLessEqual(total, 501)
+            close(store)
+
+    def test_row_cap_orders_by_finished_not_created(self):
+        """复核 BUG-2:done_late 的 created 很早、finished 很晚。
+        行数上限若按 created 排序,会把刚拿到的迟到结果优先淘汰掉。"""
+        with temp_db() as db:
+            store = server.JobStore(db)
+            now = time.time()
+            with store.lock:
+                for i in range(600):
+                    store.conn.execute(
+                        "INSERT INTO jobs(id,name,arguments,created,expires,leased,status,finished)"
+                        " VALUES(?,?,?,?,?,0,'done',?)",
+                        (uuid.uuid4().hex, "tool", "{}", now - 600 + i, now, now - 600 + i),
+                    )
+                late_id = uuid.uuid4().hex
+                store.conn.execute(
+                    "INSERT INTO jobs(id,name,arguments,created,expires,leased,status,finished)"
+                    " VALUES(?,?,?,?,?,0,'done_late',?)",
+                    (late_id, "tool", "{}", now - 5000, now, now + 1),
+                )
+                store.conn.commit()
+
+            store.purge(days=7, keep=500)
+
+            self.assertEqual(status_of(store, late_id), "done_late",
+                             "刚拿到结果的迟到任务不得因 created 太早被裁掉")
             close(store)
 
     def test_stale_pending_is_removed(self):

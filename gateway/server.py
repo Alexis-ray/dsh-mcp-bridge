@@ -255,6 +255,22 @@ class JobStore:
         self.conn.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status)")
         self.conn.commit()
         self.purge()
+        self.abandon_leased()
+
+    def abandon_leased(self):
+        """A fresh store means a fresh gateway, so nothing can still be in flight.
+
+        Anything left in 'leased' was handed to an executor that can no longer report
+        back through this process. Marking it now keeps the audit trail honest and
+        stops a row from sitting in 'leased' for days.
+        """
+        with self.lock:
+            cursor = self.conn.execute(
+                "UPDATE jobs SET status='abandoned', finished=? WHERE status='leased'",
+                (time.time(),),
+            )
+            self.conn.commit()
+            return cursor.rowcount
 
     def add(self, job, call_timeout):
         now = time.time()
@@ -324,12 +340,12 @@ class JobStore:
                 "DELETE FROM jobs WHERE status IN " + finished + " AND finished < ?",
                 (cutoff,),
             )
-            # Only finished rows count against the row cap. Deleting by age alone
-            # would drop an active job whose result the caller is still waiting for.
+            # Only finished rows count against the row cap, and "recent" means finished
+            # recently: a done_late row was created early but resolved just now.
             self.conn.execute(
                 "DELETE FROM jobs WHERE status IN " + finished
                 + " AND id NOT IN (SELECT id FROM jobs WHERE status IN " + finished
-                + " ORDER BY created DESC LIMIT ?)",
+                + " ORDER BY COALESCE(finished, created) DESC LIMIT ?)",
                 (keep,),
             )
             # A job stuck in pending/leased past the retention window can never run.
@@ -358,6 +374,8 @@ class JobQueue:
             LOG.exception("Could not restore persisted jobs")
             return
         now = time.monotonic()
+        restored = 0
+        abandoned = 0
         for row in rows:
             try:
                 arguments = json.loads(row["arguments"])
@@ -371,11 +389,14 @@ class JobQueue:
                 # twice, a command executed twice), so record it as abandoned instead.
                 self._persist(self.store.finish, row["id"], None, "abandoned")
                 LOG.warning("abandoned leased job %s after restart", row["id"])
+                abandoned += 1
                 continue
             job = Job(row["id"], row["name"], arguments, now + self.call_timeout, orphan=True)
             self.pending[job.id] = job
-        if rows:
-            LOG.info("restored %d unfinished jobs from %s", len(rows), self.store.path)
+            restored += 1
+        if restored or abandoned:
+            LOG.info("restored %d unfinished jobs and abandoned %d leased jobs from %s",
+                     restored, abandoned, self.store.path)
 
     def _persist(self, write, *args):
         if self.store is None:
@@ -458,8 +479,9 @@ class JobQueue:
             stored = self._persist(self.store.finish_late, job_id, result)
             if stored:
                 LOG.info("%s stored late result after timeout", job_id)
-            else:
-                LOG.warning("%s result arrived for an unknown or already stored job", job_id)
+            elif stored == 0:
+                LOG.warning("%s result arrived for an unknown or already resolved job", job_id)
+            # stored is None only when the write itself failed; _persist logged it already.
 
 
 def validate_result(result):
