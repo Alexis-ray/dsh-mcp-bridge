@@ -736,12 +736,6 @@ class Handler(BaseHTTPRequestHandler):
         oauth = self.server.oauth if token_key == "mcpToken" else None
         limiter = self.server.failures
         remote = self.client_address[0]
-        throttled = limiter.blocked_for(remote)
-        if throttled:
-            self.mcp_auth = "throttled"
-            self.respond(429, {"error": "Too many failed attempts"},
-                         {"Retry-After": str(int(throttled) + 1)})
-            return False
         headers = self.headers.get_all("Authorization", [])
         if len(headers) == 1:
             scheme, _, value = headers[0].partition(" ")
@@ -754,9 +748,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.mcp_auth = "oauth"
                     limiter.record_success(remote)
                     return True
+        # A valid credential always wins: the throttle only ever applies to attempts
+        # that already failed, so a burst of junk requests cannot lock the operator
+        # out of their own bridge.
         self.mcp_auth = "rejected"
         limiter.record_failure(remote)
+        throttled = limiter.blocked_for(remote)
         challenge = oauth.challenge if oauth is not None else 'Bearer realm="dsh-mcp"'
+        if throttled:
+            self.respond(429, {"error": "Too many failed attempts"},
+                         {"WWW-Authenticate": challenge,
+                          "Retry-After": str(int(throttled) + 1)})
+            return False
         self.respond(401, {"error": "Unauthorized"}, {"WWW-Authenticate": challenge})
         return False
 
