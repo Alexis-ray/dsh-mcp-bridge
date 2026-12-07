@@ -33,10 +33,10 @@ python gateway/server.py --settings C:/path/to/gateway.settings.json
 ```
 
 ```powershell
-./windows/Start-Worker.ps1 -SettingsPath C:/path/to/worker.settings.json -LogDirectory C:/path/to/worker-logs
+./windows/Start-Worker-Clean.ps1 -SettingsPath C:/path/to/worker.settings.json -LogDirectory C:/path/to/worker-logs
 ```
 
-Connect your MCP client to `http://localhost:18746/mcp` with the Streamable HTTP transport and the `Authorization: Bearer <mcpToken>` request header. The worker authenticates separately with `bridgeToken`. `GET /healthz` checks gateway liveness. An authenticated `get_prompt` call also checks that the worker can execute a tool.
+Connect your MCP client to `http://localhost:18746/mcp` with the Streamable HTTP transport and the `Authorization: Bearer <mcpToken>` request header. The worker authenticates separately with `bridgeToken`. `GET /healthz` is unauthenticated and reports the executor, not just this process: `{"status":"ok","worker":"online","last_poll_seconds":3.2,"queued":0,"running":0}`, with `status` switching to `degraded` when the worker is gone.
 
 ## Deploy remotely
 

@@ -26,7 +26,10 @@ TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]{32,256}={0,2}")
 JOB_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 MCP_TIMEOUT_SECONDS = 1800
 MAX_CALL_TIMEOUT_SECONDS = 86_400
-POLL_TIMEOUT_SECONDS = 30
+# The executor aborts its long-poll fetch after 27 s, so this must stay below it.
+# At 30 s every idle cycle ended in a client-side timeout, a reconnect and an
+# "HTTP request handler failed" warning in the gateway log.
+POLL_TIMEOUT_SECONDS = 25
 MAX_PENDING = 256
 MAX_HTTP_REQUESTS = 64
 MAX_MCP_BYTES = 8_388_608
@@ -567,6 +570,29 @@ class JobQueue:
                     return None
                 self.condition.wait(deadline - now)
 
+    def snapshot(self):
+        """What the gateway can honestly report about the executor right now.
+
+        A long tool call keeps the worker busy instead of polling, so a stale
+        `last_poll` alone does not mean the executor is gone: any job currently
+        leased and inside its deadline proves it is still working.
+        """
+        now = time.monotonic()
+        with self.condition:
+            last = self.last_poll
+            queued = sum(1 for job in self.pending.values()
+                         if not job.leased and job.deadline > now)
+            running = sum(1 for job in self.pending.values()
+                          if job.leased and job.deadline > now)
+        idle = None if last is None else round(now - last, 1)
+        online = running > 0 or (idle is not None and idle <= self.poll_timeout + 5)
+        return {
+            "worker": "online" if online else "offline",
+            "last_poll_seconds": idle,
+            "queued": queued,
+            "running": running,
+        }
+
     def complete(self, job_id, result):
         late = False
         with self.condition:
@@ -871,7 +897,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.handle_oauth():
             return
         if self.path == "/healthz":
-            self.respond(200, {"status": "ok"})
+            # Unauthenticated on purpose: an external watchdog has no credential.
+            # It answers about the executor, not just about this process, so a
+            # gateway that is up but cannot run anything reports degraded.
+            snapshot = self.server.jobs.snapshot()
+            healthy = snapshot["worker"] == "online"
+            self.respond(200, {"status": "ok" if healthy else "degraded", **snapshot})
         elif self.path == "/mcp":
             if self.allow_origin() and self.authorize("mcpToken"):
                 self.respond(405, headers={"Allow": "POST"})

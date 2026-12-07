@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -311,6 +311,22 @@ async function verifyImagesAndSearch(client, { parent, relativeParent }, setting
   console.log('PASS 根目录宽泛查找和 grep 100 条后的分页');
 }
 
+async function pruneFixtures(settings) {
+  const base = resolve(settings.workspaceRoot, settings.fixtureDirectory ?? '.');
+  const cutoff = Date.now() - 86_400_000;
+  const entries = await readdir(base, { withFileTypes: true }).catch(() => []);
+  let pruned = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('verify-')) continue;
+    const directory = join(base, entry.name);
+    const info = await stat(directory).catch(() => undefined);
+    if (info === undefined || info.mtimeMs >= cutoff) continue;
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    pruned += 1;
+  }
+  if (pruned) console.log(`PASS 清理 ${pruned} 个超过一天的验收目录`);
+}
+
 async function verifyShellTools(client, settings, { parent, relativeParent }) {
   const foreground = await call(client, 'dsh_pwsh', {
     command: '$PWD.Path',
@@ -398,6 +414,8 @@ async function main() {
     if (mode === 'live') {
       stage = '验证未公开工具';
       await verifyUnknownTool(client);
+      stage = '清理上次遗留的验收目录';
+      await pruneFixtures(settings);
       stage = '验证文件读写和目录边界';
       const fixture = await verifyFileTools(client, settings);
       stage = '验证图片和搜索';
