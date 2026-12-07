@@ -49,21 +49,20 @@ node verify.mjs online ..\config\client.settings.json
 
 ## 运维
 
-**看护**：计划任务每分钟跑一次 `windows/watchdog.ps1`。
-
-- 端口没监听 → 跑 `start-all.ps1`
-- worker 进程没了 → 立刻重启 worker
-- 心跳连续两次异常 → 重启 worker
-- 同一组件 5 分钟内不重复重启，避免死循环
-- 日志 `config/logs/watchdog.log`（超过 256 KB 只留最后 400 行）
+没有常驻看护进程（按需手动处理）。挂了就：
 
 ```powershell
-# 安装 / 卸载 / 暂停
-& windows\install-watchdog.ps1
-& windows\install-watchdog.ps1 -Uninstall
-New-Item config\watchdog.off        # 暂停（删掉即恢复）
-& windows\watchdog.ps1 -Force       # 手动跑一次
+& windows\start-all.ps1          # 幂等：只补齐缺的那一层
+curl.exe http://127.0.0.1:18746/healthz
 ```
+
+**长任务**：
+
+`dsh_pwsh` 前台默认等 **45 秒**，超过自动转后台并返回 job id（命令不中断）。这个默认值刻意低于常见 MCP 客户端 ~60 秒的工具调用预算——否则客户端先超时，调用方永远拿不到结果。
+
+调大用 `config/worker.settings.json` 的 `foregroundWaitMs`，或在单次调用里传 `timeoutMs`（上限是网关的 `callTimeoutSeconds`）。
+
+后台任务记在 `config/longjobs.json`。worker 重启后，这些任务无法继续（进程随 DSH 的作业对象一起结束），但 `dsh_job_list` 会把它们标成 `interrupted` 并列出原始命令——**让丢失可见，而不是静默**。
 
 **令牌轮换**：
 
@@ -79,7 +78,7 @@ New-Item config\watchdog.off        # 暂停（删掉即恢复）
 | 文件 | 内容 |
 |---|---|
 | `config\logs\gateway.log` | 网关请求、OAuth、超时 |
-| `config\logs\watchdog.log` | 看护的每次判断和修复 |
+| `config\longjobs.json` | 长任务台账（7 天清理） |
 | `config\logs\worker-<id>.log` | worker 每次启动一份，看护保留 7 天 |
 | `config\audit.jsonl` | 每次工具调用一行，凭据脱敏，64 MB 轮转 |
 | `config\jobs.sqlite3` | 任务历史，7 天 / 500 条自动清理 |
@@ -93,7 +92,7 @@ New-Item config\watchdog.off        # 暂停（删掉即恢复）
 **已经放开（按用户明确要求）**：
 
 - 文件工具接受任意绝对路径，整机可读写，跟随符号链接
-- `dsh_pwsh` 无命令白名单，前台最长等 10 分钟，后台任务不限时
+- `dsh_pwsh` 无命令白名单；前台默认 45 秒，后台任务不限时
 - 网关调用超时 1800 秒，认证失败不再限速
 
 **保留的**：
@@ -108,7 +107,8 @@ New-Item config\watchdog.off        # 暂停（删掉即恢复）
 
 ## 已知问题
 
-1. worker 是单线程串行执行：一条长命令会阻塞后续调用。需要并行就拆成后台任务。
-2. DSH 升级可能改变内部包布局，worker 启动会失败（`worker startup or shutdown failed`）。升级后先跑一次自检。
-3. `_verify\` 目录由自检自动清理超过一天的子目录，但不会清空当前那次。
-4. 图片预览链接无鉴权，链接进聊天记录即等于 10 分钟公开。
+1. worker 是单线程串行执行：一次只跑一个工具调用。前台命令在 45 秒后转后台，所以阻塞有上限；要真并行就拆成后台任务。
+2. 后台任务活在 worker 进程里，worker 重启即中断（DSH 用作业对象管理子进程，杀父即杀子）。台账只能让它可见，不能让它续命——长命令请自己把输出重定向到文件。
+3. DSH 升级可能改变内部包布局，worker 启动会失败（`worker startup or shutdown failed`）。升级后先跑一次自检。
+4. `_verify\` 目录由自检自动清理超过一天的子目录，但不会清空当前那次。
+5. 图片预览链接无鉴权，链接进聊天记录即等于 10 分钟公开。

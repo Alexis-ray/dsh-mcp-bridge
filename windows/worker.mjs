@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { open, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -33,7 +33,12 @@ const GLOB_VCS_EXCLUDES = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'];
 // only waits for the foreground result; background jobs are never capped.
 const MAX_EXECUTION_MS = 86_400_000;
 const LEASE_TRANSIT_ALLOWANCE_MS = 1_000;
-const FOREGROUND_WAIT_MS = 600_000;
+// How long a foreground command is awaited before it is handed back as a job id.
+// This must stay below an MCP client's own tool-call budget, otherwise the caller
+// gives up first and never learns the outcome. 45 s leaves room for a ~60 s client.
+// Passing timeoutMs explicitly still overrides it, up to the gateway deadline.
+const FOREGROUND_WAIT_MS = 45_000;
+const LEDGER_RETENTION_MS = 7 * 86_400_000;
 const MAX_PATH_CHARS = 32_000;
 const REQUEST_ID = /^[a-z0-9_-]{1,128}$/i;
 const EXECUTION_TOOLS = new Set(['dsh_pwsh', 'dsh_job_list', 'dsh_job_output', 'dsh_job_kill']);
@@ -162,6 +167,10 @@ async function readSettings(filePath) {
     baseUrl, workspaceRoot, instructionsPath, bridgeToken: settings.bridgeToken, dshAppAsar: settings.dshAppAsar,
     maxExecutionMs: milliseconds('maxExecutionMs', MAX_EXECUTION_MS),
     foregroundWaitMs: milliseconds('foregroundWaitMs', FOREGROUND_WAIT_MS),
+    // Beside the settings file by default, which is the unversioned config/ directory.
+    ledgerPath: typeof settings.ledgerPath === 'string' && settings.ledgerPath.length
+      ? path.resolve(settings.ledgerPath)
+      : path.join(path.dirname(path.resolve(filePath)), 'longjobs.json'),
   };
 }
 
@@ -483,7 +492,153 @@ async function getPrompt(settings, args, signal) {
   return textResult(`${guidance}\n${rules}`);
 }
 
-function registerToolDispatcher(ctx, settings, requireDsh) {
+/**
+ * Durable record of long-running work.
+ *
+ * A background pwsh job lives in the worker's memory, so a worker restart loses it
+ * without a trace. The ledger cannot keep that process alive, but it makes the loss
+ * visible: an entry still marked `running` after a restart is reported as
+ * `interrupted` instead of silently disappearing. It is best effort by design —
+ * a ledger write failure must never fail the tool call it describes.
+ */
+class JobLedger {
+  constructor(filePath) {
+    this.path = filePath;
+    this.entries = undefined;
+    this.tail = Promise.resolve();
+  }
+
+  async load() {
+    if (this.entries !== undefined) return this.entries;
+    try {
+      const parsed = JSON.parse(decodeText(await boundedFile(this.path, MAX_FILE_BYTES)));
+      this.entries = record(parsed) ? parsed : {};
+    } catch {
+      this.entries = {};
+    }
+    return this.entries;
+  }
+
+  update(mutate) {
+    const run = this.tail.then(async () => {
+      const entries = await this.load();
+      const result = mutate(entries);
+      const cutoff = Date.now() - LEDGER_RETENTION_MS;
+      for (const [id, entry] of Object.entries(entries)) {
+        if (Date.parse(entry.started ?? '') < cutoff) delete entries[id];
+      }
+      try {
+        await writeFile(this.path, `${JSON.stringify(entries, null, 2)}\n`, 'utf8');
+      } catch {
+        // The ledger is advisory; a read-only config directory must not break tool calls.
+      }
+      return result;
+    });
+    this.tail = run.catch(() => {});
+    return run;
+  }
+
+  track(id, entry) {
+    return this.update((entries) => {
+      entries[id] = { ...entry, started: new Date().toISOString(), outcome: 'running' };
+    });
+  }
+
+  settle(id, outcome) {
+    return this.update((entries) => {
+      const entry = entries[id];
+      if (entry === undefined || entry.outcome !== 'running') return;
+      entry.outcome = outcome;
+      entry.finished = new Date().toISOString();
+    });
+  }
+
+  async unsettled() {
+    await this.tail.catch(() => {});
+    const entries = await this.load();
+    return Object.entries(entries)
+      .filter(([, entry]) => entry.outcome === 'running')
+      .map(([id, entry]) => ({ id, ...entry }));
+  }
+
+  async markInterrupted() {
+    const ids = [];
+    await this.update((entries) => {
+      for (const [id, entry] of Object.entries(entries)) {
+        if (entry.outcome !== 'running') continue;
+        entry.outcome = 'interrupted';
+        entry.finished = new Date().toISOString();
+        ids.push(id);
+      }
+    });
+    this.interrupted = ids;
+    return ids.length;
+  }
+
+  /** Hand the jobs a restart stranded to the caller once, then stop repeating them. */
+  takeInterrupted() {
+    const ids = this.interrupted ?? [];
+    this.interrupted = [];
+    const entries = this.entries ?? {};
+    return ids
+      .map((id) => ({ id, ...entries[id] }))
+      .filter((entry) => typeof entry.command === 'string');
+  }
+}
+
+/**
+ * Keep the on-disk ledger in step with what the executor reported, and surface
+ * long jobs that a restart left in limbo. Bookkeeping only: a ledger failure is
+ * swallowed so it can never turn a successful command into a failed tool call.
+ */
+async function noteLongJob(ledger, nativeName, args, native, response) {
+  try {
+    const value = native.value ?? {};
+    if (nativeName === 'pwsh') {
+      if (typeof value.jobId !== 'string') return;
+      await ledger.track(value.jobId, {
+        command: typeof args.command === 'string' ? args.command : '',
+        kind: value.kind,
+      });
+      appendText(response, `Tracked as long job ${value.jobId}. Poll dsh_job_output; if this worker restarts, dsh_job_list reports it as interrupted.`);
+      return;
+    }
+    if (nativeName === 'job_output') {
+      const status = value.job?.status;
+      if (status === 'completed' || status === 'failed' || status === 'killed') {
+        await ledger.settle(args.job_id, status);
+      }
+      return;
+    }
+    if (nativeName === 'job_kill') {
+      await ledger.settle(args.job_id, 'killed');
+      return;
+    }
+    if (nativeName === 'job_list') {
+      const jobs = Array.isArray(value) ? value : [];
+      const known = new Set(jobs.map((job) => job.id));
+      const stranded = [...ledger.takeInterrupted(), ...await ledger.unsettled()]
+        .filter((entry) => !known.has(entry.id));
+      const orphans = stranded.filter((entry, index) => stranded.findIndex((other) => other.id === entry.id) === index);
+      if (orphans.length === 0) return;
+      const extra = orphans.map((entry) => ({
+        id: entry.id,
+        status: 'interrupted',
+        label: entry.command,
+        started: entry.started,
+      }));
+      response.structuredContent = { jobs: [...jobs, ...extra] };
+      appendText(response,
+        `${extra.length} long job(s) started before the last worker restart have an unknown outcome:\n`
+        + extra.map((job) => `- ${job.id}: ${String(job.label).slice(0, 200)}`).join('\n')
+        + '\nCheck their side effects before running them again.');
+    }
+  } catch {
+    // Advisory only.
+  }
+}
+
+function registerToolDispatcher(ctx, settings, requireDsh, ledger) {
   const root = settings.workspaceRoot;
   let activeEdit;
   let activeWrite;
@@ -542,7 +697,10 @@ function registerToolDispatcher(ctx, settings, requireDsh) {
       } else if (nativeName === 'job_output' && args.wait === true) {
         nativeArgs = { ...args, timeout_ms: Math.min(args.timeout_ms ?? settings.foregroundWaitMs, waitBudget) };
       }
-      return executionResult(nativeName, await execute(id, nativeName, nativeArgs, signal));
+      const native = await execute(id, nativeName, nativeArgs, signal);
+      const response = executionResult(nativeName, native);
+      if (!native.isError) await noteLongJob(ledger, nativeName, args, native, response);
+      return response;
     }
 
     if (name === 'dsh_glob' || name === 'dsh_grep') {
@@ -764,11 +922,16 @@ async function boot(settings) {
     throw new Error('Required DSH tools did not register.');
   }
   let running;
+  const ledger = new JobLedger(settings.ledgerPath);
+  const interrupted = await ledger.markInterrupted();
+  if (interrupted) {
+    console.log(`${interrupted} long job(s) did not survive the previous restart; dsh_job_list reports them as interrupted`);
+  }
   await ctx.plugin({
     name: 'dsh-mcp-bridge',
     inject: ['tools', 'fs'],
     apply(pluginCtx) {
-      const dispatch = registerToolDispatcher(pluginCtx, settings, requireDsh);
+      const dispatch = registerToolDispatcher(pluginCtx, settings, requireDsh, ledger);
       pluginCtx.effect(() => {
         running = poll(settings, dispatch, shutdown.signal);
         return () => shutdown.abort();
