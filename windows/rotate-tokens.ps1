@@ -77,7 +77,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   Where-Object { $_.CommandLine -match 'gateway\\server\.py' } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 # worker 内存里也缓存着 bridgeToken,只重启网关会让它一直 401
-Get-CimInstance Win32_Process -Filter "Name='DSH Desktop.exe'" |
+Get-CimInstance Win32_Process -Filter "Name='DSH NEXT.exe'" |
   Where-Object { $_.CommandLine -match 'expose-internals.*worker\.mjs' } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 3

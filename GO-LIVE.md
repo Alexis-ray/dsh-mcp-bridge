@@ -10,7 +10,7 @@ Tailscale Funnel 已接入，网页 Gemini 可以通过 MCP 直接操作这台�
    ↓  OAuth（issuer = https://<machine>.<tailnet>.ts.net）
 Tailscale Funnel → 127.0.0.1:18746
    ↓  网关（gateway/server.py，长轮询派活）
-本机 worker（DSH Desktop.exe 以 ELECTRON_RUN_AS_NODE 跑 windows/worker.mjs）
+本机 worker（DSH NEXT.exe 以 ELECTRON_RUN_AS_NODE 跑 windows/worker.mjs）
    ↓
 DSH 的文件 / PowerShell / 后台任务工具
 ```
@@ -27,7 +27,7 @@ DSH 的文件 / PowerShell / 后台任务工具
 | 守则 | `D:\Files\Gemini\AGENTS.md`，`get_prompt` 每次从磁盘读，改完立即生效 |
 | 配置 | `config/`（`.gitignore` 已排除，含令牌，**不要提交、不要放同步盘**） |
 | 看护 | 计划任务 `DSH-MCP-Bridge Watchdog`，每分钟自查自愈 |
-| 适配 | `windows/worker.mjs` 自动探测 DSH 2.0.18 与旧版布局 |
+| 适配 | `windows/worker.mjs` 自动探测 DSH NEXT 2.0.24-next（`app.asar`）与旧版布局 |
 
 ## 怎么验证
 

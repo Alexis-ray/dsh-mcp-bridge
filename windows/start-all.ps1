@@ -44,7 +44,7 @@ if (-not $tcp.TcpTestSucceeded) {
 
 # 3) Worker (ELECTRON_RUN_AS_NODE, no DSH GUI needed)
 $w = Get-CimInstance Win32_Process | Where-Object {
-    $_.CommandLine -match 'worker\.mjs' -and $_.Name -eq 'DSH Desktop.exe'
+    $_.CommandLine -match 'worker\.mjs' -and $_.Name -eq 'DSH NEXT.exe'
 } | Select-Object -First 1
 if (-not $w) {
     & (Join-Path $root 'windows\Start-Worker-Clean.ps1') `
