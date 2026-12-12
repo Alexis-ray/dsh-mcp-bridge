@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { open, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Two hard-wired limits remain in this file on purpose, and neither is a capability
 // limit: the MCP wire budget for one image payload (Gemini cannot accept a larger
@@ -196,7 +196,12 @@ function nativeResult(result, root) {
       content.push(text);
     }
   }
-  if (!content.length) return textResult(result.isError ? 'DSH reported an error.' : 'Operation completed.', !!result.isError);
+  if (!content.length) {
+    const errorMessage = result.isError && typeof result.error?.message === 'string' && result.error.message.length
+      ? (root === undefined ? result.error.message : result.error.message.replaceAll(`${root}${path.sep}`, '').replaceAll(root, '.'))
+      : 'DSH reported an error.';
+    return textResult(result.isError ? errorMessage : 'Operation completed.', !!result.isError);
+  }
   return textResult(content.join('\n\n'), !!result.isError);
 }
 
@@ -638,7 +643,43 @@ async function noteLongJob(ledger, nativeName, args, native, response) {
   }
 }
 
-function registerToolDispatcher(ctx, settings, requireDsh, ledger) {
+function usesBatchToolExecution(tools) {
+  return typeof tools?.setExecutor === 'function' || typeof tools?.selectExecutor === 'function';
+}
+
+function serializeBatchArguments(args) {
+  if (typeof args === 'string') return args;
+  return JSON.stringify(args ?? {});
+}
+
+function unwrapBatchResult(batch, callId) {
+  if (!record(batch) || !Array.isArray(batch.results)) {
+    throw new Error('DSH tool batch execution returned an invalid result.');
+  }
+  const entry = batch.results.find((item) => record(item) && item.callId === callId)
+    ?? (batch.results.length === 1 && record(batch.results[0]) && batch.results[0].callId === undefined
+      ? batch.results[0]
+      : undefined);
+  if (!entry || !record(entry.result)) {
+    throw new Error('DSH tool batch execution did not return a result for the call.');
+  }
+  return entry.result;
+}
+
+function createToolExecutor(tools, { batch = usesBatchToolExecution(tools) } = {}) {
+  if (!batch) {
+    return (id, name, args, signal) => tools.execute({ callId: id, name, arguments: args, signal });
+  }
+  return async (id, name, args, signal) => {
+    const batchResult = await tools.execute({
+      calls: [{ id, name, arguments: serializeBatchArguments(args) }],
+      signal,
+    });
+    return unwrapBatchResult(batchResult, id);
+  };
+}
+
+function registerToolDispatcher(ctx, settings, requireDsh, ledger, options) {
   const root = settings.workspaceRoot;
   let activeEdit;
   let activeWrite;
@@ -659,7 +700,7 @@ function registerToolDispatcher(ctx, settings, requireDsh, ledger) {
     await resolveWorkspacePath(root, expected.relative, { allowMissing: true });
     expected.signal.throwIfAborted();
   });
-  const execute = (id, name, args, signal) => ctx.tools.execute({ callId: id, name, arguments: args, signal });
+  const execute = createToolExecutor(ctx.tools, options);
 
   return async ({ id, name, arguments: args }, signal, executionMs) => {
     if (!TOOL_NAMES.has(name)) throw new RequestError('Unknown DSH tool.');
@@ -886,41 +927,79 @@ async function poll(settings, dispatch, signal) {
   }
 }
 
-async function boot(settings) {
-  const legacyBundle = path.join(settings.dshAppAsar, 'dsh', 'node_modules', '@deepseek-ai');
-  const bundleRoot = existsSync(legacyBundle)
+function resolveDshBundle(dshAppAsar) {
+  const legacyBundle = path.join(dshAppAsar, 'dsh', 'node_modules', '@deepseek-ai');
+  const legacy = existsSync(legacyBundle);
+  const bundleRoot = legacy
     ? legacyBundle
-    : path.join(settings.dshAppAsar, 'node_modules', '@deepseek-ai');
-  const legacyManifest = path.join(settings.dshAppAsar, 'dsh', 'package.json');
-  const requireDsh = createRequire(pathToFileURL(existsSync(legacyManifest)
+    : path.join(dshAppAsar, 'node_modules', '@deepseek-ai');
+  const legacyManifest = path.join(dshAppAsar, 'dsh', 'package.json');
+  const manifestPath = existsSync(legacyManifest)
     ? legacyManifest
-    : path.join(settings.dshAppAsar, 'package.json')));
-  const load = (name) => import(pathToFileURL(path.join(bundleRoot, name, 'lib', 'index.js')).href);
+    : path.join(dshAppAsar, 'package.json');
+  const nativeExecutorPath = path.join(bundleRoot, 'dsh-tool-executor-native', 'lib', 'index.js');
+  return {
+    layout: legacy ? 'legacy' : 'next',
+    bundleRoot,
+    manifestPath,
+    nativeExecutorPath,
+    hasNativeExecutor: existsSync(nativeExecutorPath),
+  };
+}
+
+async function mountToolExecutor(ctx, nativeExecutor) {
+  if (!usesBatchToolExecution(ctx.tools)) return false;
+  if (!nativeExecutor) {
+    throw new Error('Required DSH native tool executor plugin is missing.');
+  }
+  await ctx.plugin(nativeExecutor.default ?? nativeExecutor);
+  if (typeof ctx.tools.selectExecutor === 'function') {
+    ctx.tools.selectExecutor();
+  }
+  return true;
+}
+
+async function createDshRuntime(settings) {
+  const bundle = resolveDshBundle(settings.dshAppAsar);
+  const requireDsh = createRequire(pathToFileURL(bundle.manifestPath));
+  const load = (name) => import(pathToFileURL(path.join(bundle.bundleRoot, name, 'lib', 'index.js')).href);
   const [cordis, systemPrompt, runtime, localFs, localSubprocess, fileTools, searchTools,
-    localPwsh, shellEnv, localJobs, pwshTool, jobTools] = await Promise.all([
-    'cordis', 'dsh-system-prompt', 'dsh-tools', 'dsh-fs-local', 'dsh-subprocess-local', 'dsh-tool-fs', 'dsh-tool-fs-search',
-    'dsh-pwsh-local', 'dsh-shell-env', 'dsh-jobs-local', 'dsh-tool-pwsh', 'dsh-tool-jobs',
-  ].map(load));
+    localPwsh, shellEnv, localJobs, pwshTool, jobTools, nativeExecutor] = await Promise.all([
+    ...['cordis', 'dsh-system-prompt', 'dsh-tools', 'dsh-fs-local', 'dsh-subprocess-local', 'dsh-tool-fs', 'dsh-tool-fs-search',
+      'dsh-pwsh-local', 'dsh-shell-env', 'dsh-jobs-local', 'dsh-tool-pwsh', 'dsh-tool-jobs'].map(load),
+    bundle.hasNativeExecutor ? load('dsh-tool-executor-native') : Promise.resolve(undefined),
+  ]);
   process.chdir(settings.workspaceRoot);
   const ctx = new cordis.Context();
+  try {
+    await ctx.plugin(systemPrompt.default);
+    await ctx.plugin(runtime.default);
+    const batchExecution = await mountToolExecutor(ctx, nativeExecutor);
+    ctx.provide('workingDirectory', { ensure: () => settings.workspaceRoot });
+    await ctx.plugin(localFs.default, { cwd: settings.workspaceRoot });
+    await ctx.plugin(localSubprocess.default);
+    await ctx.plugin(localPwsh.default, { cwd: settings.workspaceRoot });
+    await ctx.plugin(shellEnv);
+    await ctx.plugin(localJobs.default);
+    await ctx.plugin(pwshTool);
+    await ctx.plugin(jobTools, { completionDelivery: 'quiet' });
+    await ctx.plugin(fileTools, { readImage: false, readMaxBytes: 1024 * 1024, readLimit: 200_000 });
+    await ctx.plugin(searchTools, { sampleOverCapGlobResults: true, globMaxResults: GLOB_RESULT_LIMIT, grepMaxMatches: GREP_PAGE_MAX, grepMaxLineBytes: GREP_LINE_PREVIEW, rawOutputMaxBytes: 64 * 1024 * 1024 });
+    if (![...TOOL_NAMES].filter((name) => !['get_prompt', 'dsh_read_image'].includes(name)).every((name) => ctx.tools.get(name.slice(4)))) {
+      throw new Error('Required DSH tools did not register.');
+    }
+    return { ctx, requireDsh, bundle, batchExecution };
+  } catch (error) {
+    await ctx.fiber.dispose().catch(() => {});
+    throw error;
+  }
+}
+
+async function boot(settings) {
+  const { ctx, requireDsh, batchExecution } = await createDshRuntime(settings);
   const shutdown = new AbortController();
   process.once('SIGINT', () => shutdown.abort());
   process.once('SIGTERM', () => shutdown.abort());
-  await ctx.plugin(systemPrompt.default);
-  await ctx.plugin(runtime.default);
-  ctx.provide('workingDirectory', { ensure: () => settings.workspaceRoot });
-  await ctx.plugin(localFs.default, { cwd: settings.workspaceRoot });
-  await ctx.plugin(localSubprocess.default);
-  await ctx.plugin(localPwsh.default, { cwd: settings.workspaceRoot });
-  await ctx.plugin(shellEnv);
-  await ctx.plugin(localJobs.default);
-  await ctx.plugin(pwshTool);
-  await ctx.plugin(jobTools, { completionDelivery: 'quiet' });
-  await ctx.plugin(fileTools, { readImage: false, readMaxBytes: 1024 * 1024, readLimit: 200_000 });
-  await ctx.plugin(searchTools, { sampleOverCapGlobResults: true, globMaxResults: GLOB_RESULT_LIMIT, grepMaxMatches: GREP_PAGE_MAX, grepMaxLineBytes: GREP_LINE_PREVIEW, rawOutputMaxBytes: 64 * 1024 * 1024 });
-  if (![...TOOL_NAMES].filter((name) => !['get_prompt', 'dsh_read_image'].includes(name)).every((name) => ctx.tools.get(name.slice(4)))) {
-    throw new Error('Required DSH tools did not register.');
-  }
   let running;
   const ledger = new JobLedger(settings.ledgerPath);
   const interrupted = await ledger.markInterrupted();
@@ -931,7 +1010,7 @@ async function boot(settings) {
     name: 'dsh-mcp-bridge',
     inject: ['tools', 'fs'],
     apply(pluginCtx) {
-      const dispatch = registerToolDispatcher(pluginCtx, settings, requireDsh, ledger);
+      const dispatch = registerToolDispatcher(pluginCtx, settings, requireDsh, ledger, { batch: batchExecution });
       pluginCtx.effect(() => {
         running = poll(settings, dispatch, shutdown.signal);
         return () => shutdown.abort();
@@ -947,11 +1026,41 @@ async function boot(settings) {
   }
 }
 
-try {
-  await boot(await readSettings(process.argv[2]));
-} catch (error) {
-  // Externally supplied values and credential-bearing requests never go into logs.
-  const safeCode = typeof error.code === 'string' && /^[A-Z_]+$/.test(error.code) ? ` (${error.code})` : '';
-  console.error(`worker startup or shutdown failed${safeCode}`);
-  process.exitCode = 1;
+function isMainModule(metaUrl = import.meta.url, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  const entryPath = path.resolve(argv1);
+  if (samePath(selfPath, entryPath)) return true;
+  try {
+    return samePath(realpathSync(selfPath), realpathSync(entryPath));
+  } catch {
+    return false;
+  }
+}
+
+export {
+  JobLedger,
+  RequestError,
+  boot,
+  createDshRuntime,
+  createToolExecutor,
+  executionResult,
+  mountToolExecutor,
+  nativeResult,
+  registerToolDispatcher,
+  resolveDshBundle,
+  serializeBatchArguments,
+  unwrapBatchResult,
+  usesBatchToolExecution,
+};
+
+if (isMainModule()) {
+  try {
+    await boot(await readSettings(process.argv[2]));
+  } catch (error) {
+    // Externally supplied values and credential-bearing requests never go into logs.
+    const safeCode = typeof error.code === 'string' && /^[A-Z_]+$/.test(error.code) ? ` (${error.code})` : '';
+    console.error(`worker startup or shutdown failed${safeCode}`);
+    process.exitCode = 1;
+  }
 }

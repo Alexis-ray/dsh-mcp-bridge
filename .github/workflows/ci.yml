@@ -15,3 +15,12 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install pytest
       - run: python -m pytest gateway/tests
+
+  worker-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test windows/tests/worker.test.mjs
