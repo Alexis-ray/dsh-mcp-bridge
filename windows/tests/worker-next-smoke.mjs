@@ -23,26 +23,34 @@ const asText = (result) => result.content.filter((item) => item.type === 'text')
 async function loadRawDshNext(dshAppAsar, withNativeExecutor) {
   const bundle = resolveDshBundle(dshAppAsar);
   assert.equal(bundle.layout, 'next', 'Expected DSH NEXT bundle layout');
-  assert.equal(bundle.hasNativeExecutor, true, 'Expected @deepseek-ai/dsh-tool-executor-native in DSH NEXT');
+  assert.equal(bundle.hasNativeExecutor, true, 'Expected native tool registry/executor package in DSH NEXT');
   const load = (name) => import(pathToFileURL(path.join(bundle.bundleRoot, name, 'lib', 'index.js')).href);
-  const [cordis, systemPrompt, runtime, nativeExecutor] = await Promise.all([
+  const [cordis, sessionData, sessionProjection, systemPrompt, runtime, nativeExecutor] = await Promise.all([
     load('cordis'),
+    bundle.hasSessionData ? load('dsh-session-data') : Promise.resolve(undefined),
+    bundle.hasSessionProjection ? load('dsh-session-projection') : Promise.resolve(undefined),
     load('dsh-system-prompt'),
     load('dsh-tools'),
-    withNativeExecutor ? load('dsh-tool-executor-native') : Promise.resolve(undefined),
+    withNativeExecutor ? load(bundle.nativeToolPackage) : Promise.resolve(undefined),
   ]);
   const ctx = new cordis.Context();
+  if (sessionData) {
+    await ctx.plugin(sessionData.default ?? sessionData.SessionDataService ?? sessionData);
+  }
+  if (sessionProjection) {
+    await ctx.plugin(sessionProjection.default ?? sessionProjection.SessionProjectionRegistry ?? sessionProjection);
+  }
   await ctx.plugin(systemPrompt.default);
   await ctx.plugin(runtime.default);
   if (withNativeExecutor) {
     await ctx.plugin(nativeExecutor.default ?? nativeExecutor);
   }
-  return ctx;
+  return { ctx, bundle };
 }
 
 const SMOKE_CASES = {
   async 'legacy-no-executor-fails'(env) {
-    const ctx = await loadRawDshNext(env.dshAppAsar, false);
+    const { ctx, bundle } = await loadRawDshNext(env.dshAppAsar, false);
     try {
       let caught;
       try {
@@ -56,7 +64,10 @@ const SMOKE_CASES = {
         caught = error;
       }
       assert.ok(caught, 'Expected DSH NEXT tools.execute without executor to throw');
-      assert.equal(caught.code, 'TOOL_EXECUTOR_UNAVAILABLE');
+      const expectedCode = bundle.nativeToolPackage === 'dsh-tool-registry-native'
+        ? 'TOOL_REGISTRY_UNAVAILABLE'
+        : 'TOOL_EXECUTOR_UNAVAILABLE';
+      assert.equal(caught.code, expectedCode);
       return `rejected as expected with ${caught.name} (${caught.code})`;
     } finally {
       await ctx.fiber.dispose();
@@ -64,7 +75,7 @@ const SMOKE_CASES = {
   },
 
   async 'legacy-single-call-api-fails'(env) {
-    const ctx = await loadRawDshNext(env.dshAppAsar, true);
+    const { ctx } = await loadRawDshNext(env.dshAppAsar, true);
     try {
       let caught;
       try {

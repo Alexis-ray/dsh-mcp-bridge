@@ -5,7 +5,7 @@ param()
 # Designed for the user's Startup folder (runs hidden at logon).
 
 $ErrorActionPreference = 'Continue'
-$root = 'D:\Files\Github\dsh-mcp-bridge'
+$root = Split-Path -Parent $PSScriptRoot
 $logs = Join-Path $root 'config\logs'
 [void][IO.Directory]::CreateDirectory($logs)
 $log = Join-Path $logs 'start-all.log'
@@ -44,7 +44,7 @@ if (-not $tcp.TcpTestSucceeded) {
 
 # 3) Worker (ELECTRON_RUN_AS_NODE, no DSH GUI needed)
 $w = Get-CimInstance Win32_Process | Where-Object {
-    $_.CommandLine -match 'worker\.mjs' -and $_.Name -eq 'DSH NEXT.exe'
+    $_.Name -eq 'DSH NEXT.exe' -and $_.CommandLine -match 'windows[\\/]worker\.mjs' -and $_.CommandLine -notmatch 'runner\.js'
 } | Select-Object -First 1
 if (-not $w) {
     & (Join-Path $root 'windows\Start-Worker-Clean.ps1') `

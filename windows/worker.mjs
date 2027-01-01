@@ -644,7 +644,10 @@ async function noteLongJob(ledger, nativeName, args, native, response) {
 }
 
 function usesBatchToolExecution(tools) {
-  return typeof tools?.setExecutor === 'function' || typeof tools?.selectExecutor === 'function';
+  return typeof tools?.setRoot === 'function'
+    || typeof tools?.selectRoot === 'function'
+    || typeof tools?.setExecutor === 'function'
+    || typeof tools?.selectExecutor === 'function';
 }
 
 function serializeBatchArguments(args) {
@@ -937,13 +940,27 @@ function resolveDshBundle(dshAppAsar) {
   const manifestPath = existsSync(legacyManifest)
     ? legacyManifest
     : path.join(dshAppAsar, 'package.json');
-  const nativeExecutorPath = path.join(bundleRoot, 'dsh-tool-executor-native', 'lib', 'index.js');
+  const nativeRegistryPath = path.join(bundleRoot, 'dsh-tool-registry-native', 'lib', 'index.js');
+  const legacyExecutorPath = path.join(bundleRoot, 'dsh-tool-executor-native', 'lib', 'index.js');
+  const hasNativeRegistry = existsSync(nativeRegistryPath);
+  const hasLegacyExecutor = existsSync(legacyExecutorPath);
+  const nativeToolPackage = hasNativeRegistry
+    ? 'dsh-tool-registry-native'
+    : hasLegacyExecutor
+      ? 'dsh-tool-executor-native'
+      : null;
+  const nativeExecutorPath = hasNativeRegistry ? nativeRegistryPath : legacyExecutorPath;
+  const sessionDataPath = path.join(bundleRoot, 'dsh-session-data', 'lib', 'index.js');
+  const sessionProjectionPath = path.join(bundleRoot, 'dsh-session-projection', 'lib', 'index.js');
   return {
     layout: legacy ? 'legacy' : 'next',
     bundleRoot,
     manifestPath,
+    nativeToolPackage,
     nativeExecutorPath,
-    hasNativeExecutor: existsSync(nativeExecutorPath),
+    hasNativeExecutor: nativeToolPackage !== null,
+    hasSessionData: existsSync(sessionDataPath),
+    hasSessionProjection: existsSync(sessionProjectionPath),
   };
 }
 
@@ -953,7 +970,9 @@ async function mountToolExecutor(ctx, nativeExecutor) {
     throw new Error('Required DSH native tool executor plugin is missing.');
   }
   await ctx.plugin(nativeExecutor.default ?? nativeExecutor);
-  if (typeof ctx.tools.selectExecutor === 'function') {
+  if (typeof ctx.tools.selectRoot === 'function') {
+    ctx.tools.selectRoot();
+  } else if (typeof ctx.tools.selectExecutor === 'function') {
     ctx.tools.selectExecutor();
   }
   return true;
@@ -964,16 +983,27 @@ async function createDshRuntime(settings) {
   const requireDsh = createRequire(pathToFileURL(bundle.manifestPath));
   const load = (name) => import(pathToFileURL(path.join(bundle.bundleRoot, name, 'lib', 'index.js')).href);
   const [cordis, systemPrompt, runtime, localFs, localSubprocess, fileTools, searchTools,
-    localPwsh, shellEnv, localJobs, pwshTool, jobTools, nativeExecutor] = await Promise.all([
+    localPwsh, shellEnv, localJobs, pwshTool, jobTools, nativeExecutor, sessionData, sessionProjection] = await Promise.all([
     ...['cordis', 'dsh-system-prompt', 'dsh-tools', 'dsh-fs-local', 'dsh-subprocess-local', 'dsh-tool-fs', 'dsh-tool-fs-search',
       'dsh-pwsh-local', 'dsh-shell-env', 'dsh-jobs-local', 'dsh-tool-pwsh', 'dsh-tool-jobs'].map(load),
-    bundle.hasNativeExecutor ? load('dsh-tool-executor-native') : Promise.resolve(undefined),
+    bundle.nativeToolPackage ? load(bundle.nativeToolPackage) : Promise.resolve(undefined),
+    bundle.hasSessionData ? load('dsh-session-data') : Promise.resolve(undefined),
+    bundle.hasSessionProjection ? load('dsh-session-projection') : Promise.resolve(undefined),
   ]);
   process.chdir(settings.workspaceRoot);
   const ctx = new cordis.Context();
   try {
+    if (sessionData) {
+      await ctx.plugin(sessionData.default ?? sessionData.SessionDataService ?? sessionData);
+    }
+    if (sessionProjection) {
+      await ctx.plugin(sessionProjection.default ?? sessionProjection.SessionProjectionRegistry ?? sessionProjection);
+    }
     await ctx.plugin(systemPrompt.default);
     await ctx.plugin(runtime.default);
+    if (!ctx.tools) {
+      throw new Error('DSH tools service did not activate.');
+    }
     const batchExecution = await mountToolExecutor(ctx, nativeExecutor);
     ctx.provide('workingDirectory', { ensure: () => settings.workspaceRoot });
     await ctx.plugin(localFs.default, { cwd: settings.workspaceRoot });

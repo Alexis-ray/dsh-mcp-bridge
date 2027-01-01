@@ -19,9 +19,14 @@ import {
 
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 
-function createFakeContext({ batch = true, onExecute }) {
+function createFakeContext({ batch = true, apiStyle = 'executor', onExecute }) {
   const listeners = new Map();
   const versions = new Map();
+  const batchMethods = !batch
+    ? {}
+    : apiStyle === 'root'
+      ? { setRoot() {}, selectRoot() { return {}; } }
+      : { setExecutor() {}, selectExecutor() { return {}; } };
   const ctx = {
     on(event, handler) {
       listeners.set(event, handler);
@@ -47,7 +52,7 @@ function createFakeContext({ batch = true, onExecute }) {
       },
     },
     tools: {
-      ...(batch ? { setExecutor() {}, selectExecutor() { return {}; } } : {}),
+      ...batchMethods,
       execute(input) {
         return onExecute(input, ctx);
       },
@@ -56,7 +61,7 @@ function createFakeContext({ batch = true, onExecute }) {
   return ctx;
 }
 
-test('resolveDshBundle detects legacy 2.0.18 layout and next 2.0.24-next layout with/without native executor', async () => {
+test('resolveDshBundle detects legacy 2.0.18, 2.0.24-next executor, and 2.0.32-next (0.4.0-rc.2) registry layouts', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'dsh-worker-bundle-'));
   try {
     const legacyRoot = path.join(tmp, 'legacy-asar');
@@ -66,7 +71,10 @@ test('resolveDshBundle detects legacy 2.0.18 layout and next 2.0.24-next layout 
     assert.equal(legacy.layout, 'legacy');
     assert.equal(legacy.bundleRoot, path.join(legacyRoot, 'dsh', 'node_modules', '@deepseek-ai'));
     assert.equal(legacy.manifestPath, path.join(legacyRoot, 'dsh', 'package.json'));
+    assert.equal(legacy.nativeToolPackage, null);
     assert.equal(legacy.hasNativeExecutor, false);
+    assert.equal(legacy.hasSessionData, false);
+    assert.equal(legacy.hasSessionProjection, false);
 
     const nextRoot = path.join(tmp, 'next-asar');
     await mkdir(path.join(nextRoot, 'node_modules', '@deepseek-ai', 'dsh-tool-executor-native', 'lib'), { recursive: true });
@@ -76,23 +84,47 @@ test('resolveDshBundle detects legacy 2.0.18 layout and next 2.0.24-next layout 
     assert.equal(next.layout, 'next');
     assert.equal(next.bundleRoot, path.join(nextRoot, 'node_modules', '@deepseek-ai'));
     assert.equal(next.manifestPath, path.join(nextRoot, 'package.json'));
+    assert.equal(next.nativeToolPackage, 'dsh-tool-executor-native');
     assert.equal(next.hasNativeExecutor, true);
+    assert.equal(next.hasSessionData, false);
+    assert.equal(next.hasSessionProjection, false);
+
+    const next04Root = path.join(tmp, 'next-04-asar');
+    await mkdir(path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-tool-registry-native', 'lib'), { recursive: true });
+    await mkdir(path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-session-data', 'lib'), { recursive: true });
+    await mkdir(path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-session-projection', 'lib'), { recursive: true });
+    await writeFile(path.join(next04Root, 'package.json'), '{"name":"next-04"}\n', 'utf8');
+    await writeFile(path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-tool-registry-native', 'lib', 'index.js'), 'export {};\n', 'utf8');
+    await writeFile(path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-session-data', 'lib', 'index.js'), 'export {};\n', 'utf8');
+    await writeFile(path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-session-projection', 'lib', 'index.js'), 'export {};\n', 'utf8');
+    const next04 = resolveDshBundle(next04Root);
+    assert.equal(next04.layout, 'next');
+    assert.equal(next04.bundleRoot, path.join(next04Root, 'node_modules', '@deepseek-ai'));
+    assert.equal(next04.manifestPath, path.join(next04Root, 'package.json'));
+    assert.equal(next04.nativeToolPackage, 'dsh-tool-registry-native');
+    assert.equal(next04.nativeExecutorPath, path.join(next04Root, 'node_modules', '@deepseek-ai', 'dsh-tool-registry-native', 'lib', 'index.js'));
+    assert.equal(next04.hasNativeExecutor, true);
+    assert.equal(next04.hasSessionData, true);
+    assert.equal(next04.hasSessionProjection, true);
 
     const flatLegacyRoot = path.join(tmp, 'flat-no-executor');
     await mkdir(path.join(flatLegacyRoot, 'node_modules', '@deepseek-ai', 'dsh-tools', 'lib'), { recursive: true });
     await writeFile(path.join(flatLegacyRoot, 'package.json'), '{"name":"flat"}\n', 'utf8');
     const flat = resolveDshBundle(flatLegacyRoot);
     assert.equal(flat.layout, 'next');
+    assert.equal(flat.nativeToolPackage, null);
     assert.equal(flat.hasNativeExecutor, false);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
 });
 
-test('usesBatchToolExecution and mountToolExecutor distinguish legacy vs next tool runtime', async () => {
+test('usesBatchToolExecution and mountToolExecutor distinguish legacy, 0.2.x executor, and 0.4.0-rc.2 root runtimes', async () => {
   assert.equal(usesBatchToolExecution({ execute() {} }), false);
   assert.equal(usesBatchToolExecution({ execute() {}, setExecutor() {} }), true);
   assert.equal(usesBatchToolExecution({ execute() {}, selectExecutor() {} }), true);
+  assert.equal(usesBatchToolExecution({ execute() {}, setRoot() {} }), true);
+  assert.equal(usesBatchToolExecution({ execute() {}, selectRoot() {} }), true);
 
   // Legacy ctx: skips native executor even if absent or supplied
   let mounted = null;
@@ -103,7 +135,7 @@ test('usesBatchToolExecution and mountToolExecutor distinguish legacy vs next to
   assert.equal(await mountToolExecutor(legacyCtx, { name: 'native-tool-executor' }), false);
   assert.equal(mounted, null);
 
-  // Next ctx without native executor: fails fast
+  // Next 0.2.x ctx without native executor: fails fast
   const missingCtx = {
     tools: { execute() {}, setExecutor() {}, selectExecutor() {} },
     async plugin() {},
@@ -113,7 +145,17 @@ test('usesBatchToolExecution and mountToolExecutor distinguish legacy vs next to
     /native tool executor plugin is missing/i,
   );
 
-  // Next ctx with native executor: mounts plugin and verifies selectExecutor()
+  // Next 0.4.0-rc.2 ctx without native registry: fails fast
+  const missingRootCtx = {
+    tools: { execute() {}, setRoot() {}, selectRoot() {} },
+    async plugin() {},
+  };
+  await assert.rejects(
+    () => mountToolExecutor(missingRootCtx, undefined),
+    /native tool executor plugin is missing/i,
+  );
+
+  // Next 0.2.x ctx with native executor: mounts plugin and verifies selectExecutor()
   let selected = 0;
   let pluginArg = null;
   const nativePlugin = { name: 'native-tool-executor', inject: ['tools'], apply() {} };
@@ -128,6 +170,22 @@ test('usesBatchToolExecution and mountToolExecutor distinguish legacy vs next to
   assert.equal(await mountToolExecutor(nextCtx, nativePlugin), true);
   assert.equal(pluginArg, nativePlugin);
   assert.equal(selected, 1);
+
+  // Next 0.4.0-rc.2 ctx with native tool registry: mounts plugin and verifies selectRoot()
+  let rootSelected = 0;
+  let rootPluginArg = null;
+  const nativeRegistryPlugin = { name: 'native-tool-registry', inject: ['tools'], apply() {} };
+  const next04Ctx = {
+    tools: {
+      execute() {},
+      setRoot() {},
+      selectRoot() { rootSelected += 1; return {}; },
+    },
+    async plugin(mod) { rootPluginArg = mod; },
+  };
+  assert.equal(await mountToolExecutor(next04Ctx, nativeRegistryPlugin), true);
+  assert.equal(rootPluginArg, nativeRegistryPlugin);
+  assert.equal(rootSelected, 1);
 });
 
 test('serializeBatchArguments and unwrapBatchResult handle JSON payloads and error cases', () => {
@@ -414,6 +472,51 @@ test('registerToolDispatcher remains compatible with legacy DSH 2.0.18 single-ca
     assert.equal(legacyInput.name, 'pwsh');
     assert.equal(legacyInput.signal, signal);
     assert.equal(legacyInput.calls, undefined);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('registerToolDispatcher bridges batch execution for DSH 0.4.0-rc.2 setRoot/selectRoot tools service', async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'dsh-worker-04-'));
+  try {
+    const ledger = new JobLedger(path.join(workspace, 'ledger.json'));
+    let captured;
+    const ctx = createFakeContext({
+      batch: true,
+      apiStyle: 'root',
+      async onExecute(input) {
+        captured = input;
+        const call = input.calls[0];
+        const parsed = JSON.parse(call.arguments);
+        return {
+          results: [{
+            callId: call.id,
+            result: {
+              isError: false,
+              content: [{ type: 'text', text: 'root-pwsh-ok' }],
+              value: {
+                kind: 'foreground',
+                cwd: parsed.workdir,
+                exitCode: 0,
+                timedOut: false,
+                stdout: { text: 'root-pwsh-ok', truncated: false },
+                stderr: { text: '', truncated: false },
+              },
+            },
+          }],
+        };
+      },
+    });
+    const dispatch = registerToolDispatcher(ctx, { workspaceRoot: workspace, foregroundWaitMs: 5_000 }, () => {}, ledger);
+    const signal = new AbortController().signal;
+    const res = await dispatch({ id: 'rc2-1', name: 'dsh_pwsh', arguments: { command: 'Write-Output ok' } }, signal, 10_000);
+    assert.equal(res.isError, false);
+    assert.equal(res.structuredContent.exitCode, 0);
+    assert.equal(Array.isArray(captured.calls), true);
+    assert.equal(captured.calls[0].id, 'rc2-1');
+    assert.equal(captured.calls[0].name, 'pwsh');
+    assert.equal(captured.signal, signal);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

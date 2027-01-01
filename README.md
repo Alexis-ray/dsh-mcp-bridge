@@ -19,7 +19,7 @@ The selected instructions are returned to authenticated MCP clients. PowerShell 
 ## Requirements
 
 - Python 3.10 or later for the gateway. It uses the Python standard library.
-- Windows with PowerShell and DeepSeek Harness desktop installed. The worker was tested against DSH `0.2.1-rc.2` and uses the tool packages bundled with DSH.
+- Windows with PowerShell and DeepSeek Harness desktop installed. The worker was tested against DSH NEXT `2.0.32-next` (`@deepseek-ai/dsh-*` `0.4.0-rc.2`, with backward compatibility for earlier `0.2.x` releases) and uses the tool packages bundled with DSH.
 - Node.js 22 or later for the optional verification scripts.
 
 ## Run on one machine
